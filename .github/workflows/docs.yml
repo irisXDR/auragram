@@ -1,0 +1,64 @@
+#  auragram - Telegram MTProto API Client Library for Rust
+#  Copyright (C) 2026-present irisXDR <https://github.com/irisXDR>
+#
+#  This file is part of auragram.
+#
+#  auragram is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU Affero General Public License v3.0 as published
+#  by the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  auragram is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU Affero General Public License v3.0 for more details.
+#
+#  auragram is inspired from Pyroblack <https://github.com/eymarv/pyroblack>
+#
+#  You should have received a copy of the GNU Affero General Public License v3.0
+#  along with auragram.  If not, see <http://www.gnu.org/licenses/>.
+
+name: Documentation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: docs/requirements.txt
+      - run: python -m pip install -r docs/requirements.txt
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable doc --locked --no-deps -j 1
+      - run: python -m sphinx -W --keep-going -b html docs/source target/site
+      - run: cp -R target/doc target/site/rustdoc
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment

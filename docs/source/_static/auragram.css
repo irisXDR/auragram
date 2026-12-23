@@ -1,0 +1,56 @@
+/*
+auragram - Telegram MTProto API Client Library for Rust
+Copyright (C) 2026-present irisXDR <https://github.com/irisXDR>
+
+This file is part of auragram.
+
+auragram is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License v3.0 as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+auragram is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License v3.0 for more details.
+
+auragram is inspired from Pyroblack <https://github.com/eymarv/pyroblack>
+
+You should have received a copy of the GNU Affero General Public License v3.0
+along with auragram.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+[data-md-color-scheme="default"][data-md-color-primary] {
+  color-scheme: light;
+  --md-default-bg-color: #fffafb;
+  --md-primary-fg-color: #f3effa;
+  --md-primary-fg-color--light: #fffafb;
+  --md-primary-fg-color--dark: #e7e0f1;
+  --md-primary-bg-color: #1c1530;
+  --md-primary-bg-color--light: #443654;
+  --md-typeset-a-color: #d60f3c;
+  --md-accent-fg-color: #8a0f4f;
+  --md-accent-fg-color--transparent: rgb(138 15 79 / 10%);
+  --md-accent-bg-color: #fffafb;
+  --md-code-bg-color: #f6eff7;
+  --md-footer-bg-color: #1c1530;
+}
+
+[data-md-color-scheme="slate"][data-md-color-primary] {
+  color-scheme: dark;
+  --md-hue: 269deg;
+  --md-default-bg-color: #21182d;
+  --md-primary-fg-color: #1c1530;
+  --md-primary-fg-color--light: #362648;
+  --md-primary-fg-color--dark: #160f24;
+  --md-primary-bg-color: #f3effa;
+  --md-primary-bg-color--light: #d1c4e2;
+  --md-typeset-a-color: #ff4d66;
+  --md-accent-fg-color: #ff8a9b;
+  --md-accent-fg-color--transparent: rgb(255 138 155 / 13%);
+  --md-accent-bg-color: #1c1530;
+  --md-code-bg-color: #2e223b;
+  --md-footer-bg-color: #1c1530;
+}
+
+.md-header__button.md-logo img { width: auto; max-width: 8rem; }
