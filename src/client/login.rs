@@ -316,7 +316,12 @@ async fn unauthorized_client(
         user_id: 0,
         is_bot: false,
     };
-    Ok(Arc::new(Client::with_primary(storage, stored, params, session)))
+    let client = Arc::new(Client::with_primary(storage, stored, params, session));
+    // without invokeWithLayer+initConnection every RPC on the fresh connection
+    // is rejected with CONNECTION_NOT_INITED — passkey/QR login flows invoke
+    // auth methods before any authorization exists, so init must happen here
+    client.initialize_session(&client.primary).await?;
+    Ok(client)
 }
 
 fn authorized_client_from_session(
