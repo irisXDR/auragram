@@ -69,8 +69,25 @@ pub struct StoredUpdateState {
     pub seq: i32,
 }
 
+#[derive(Default)]
+struct MemoryState {
+    session: Option<StoredSession>,
+    update_state: Option<StoredUpdateState>,
+    peers: std::collections::HashMap<(u8, i64), i64>,
+    user_names: std::collections::HashMap<i64, String>,
+}
+
+enum Backend {
+    Redb(Database),
+    /// Plain in-memory maps — redb carries ~1MB of structural overhead per
+    /// database (page cache, region allocators) even when empty, which makes
+    /// it unusable for ephemeral fleets of hundreds or thousands of clients.
+    /// Update state and the peer cache live for the process lifetime only.
+    Memory(std::sync::Mutex<MemoryState>),
+}
+
 pub struct Storage {
-    db: Database,
+    backend: Backend,
 }
 
 fn decode_session(
@@ -122,18 +139,9 @@ impl Storage {
     /// files on disk are pure overhead. Update state and the peer cache live
     /// for the lifetime of the process only.
     pub fn in_memory() -> Result<Self, StorageError> {
-        let db = Database::builder()
-            .set_cache_size(PAGE_CACHE_BYTES)
-            .create_with_backend(redb::backends::InMemoryBackend::new())?;
-        let write = db.begin_write()?;
-        {
-            let _session = write.open_table(SESSION)?;
-            let _update_state = write.open_table(UPDATE_STATE)?;
-            let _peers = write.open_table(PEERS)?;
-            let _user_names = write.open_table(USER_NAMES)?;
-        }
-        write.commit()?;
-        Ok(Self { db })
+        Ok(Self {
+            backend: Backend::Memory(std::sync::Mutex::new(MemoryState::default())),
+        })
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
@@ -167,48 +175,89 @@ impl Storage {
             }
             write.commit()?;
         }
-        Ok(Self { db })
+        Ok(Self {
+            backend: Backend::Redb(db),
+        })
     }
 
     pub fn load_session(&self) -> Result<Option<StoredSession>, StorageError> {
-        let read = self.db.begin_read()?;
-        let table = read.open_table(SESSION)?;
-        Ok(table.get(())?.map(|value| decode_session(value.value())))
+        match &self.backend {
+            Backend::Redb(db) => {
+                let read = db.begin_read()?;
+                let table = read.open_table(SESSION)?;
+                Ok(table.get(())?.map(|value| decode_session(value.value())))
+            }
+            Backend::Memory(state) => Ok(state.lock().unwrap().session.clone()),
+        }
     }
 
     pub fn save_session(&self, session: &StoredSession) -> Result<(), StorageError> {
-        let write = self.db.begin_write()?;
-        {
-            let mut table = write.open_table(SESSION)?;
-            if let Some(current) = table.get(())?.map(|value| decode_session(value.value())) {
-                if !same_account(&current, session) {
-                    return Err(StorageError::AccountMismatch);
+        match &self.backend {
+            Backend::Redb(db) => {
+                let write = db.begin_write()?;
+                {
+                    let mut table = write.open_table(SESSION)?;
+                    if let Some(current) = table.get(())?.map(|value| decode_session(value.value())) {
+                        if !same_account(&current, session) {
+                            return Err(StorageError::AccountMismatch);
+                        }
+                        if current == *session {
+                            return Ok(());
+                        }
+                    }
+                    table.insert((), session_value(session))?;
                 }
-                if current == *session {
-                    return Ok(());
-                }
+                write.commit()?;
+                Ok(())
             }
-            table.insert((), session_value(session))?;
+            Backend::Memory(state) => {
+                let mut state = state.lock().unwrap();
+                if let Some(current) = state.session.clone() {
+                    if !same_account(&current, session) {
+                        return Err(StorageError::AccountMismatch);
+                    }
+                    if current == *session {
+                        return Ok(());
+                    }
+                }
+                state.session = Some(session.clone());
+                Ok(())
+            }
         }
-        write.commit()?;
-        Ok(())
     }
 
     pub(crate) fn check_account(&self, session: &StoredSession) -> Result<(), StorageError> {
-        let read = self.db.begin_read()?;
-        let table = read.open_table(SESSION)?;
-        if let Some(current) = table.get(())?.map(|value| decode_session(value.value())) {
-            if !same_account(&current, session) {
-                return Err(StorageError::AccountMismatch);
+        match &self.backend {
+            Backend::Redb(db) => {
+                let read = db.begin_read()?;
+                let table = read.open_table(SESSION)?;
+                if let Some(current) = table.get(())?.map(|value| decode_session(value.value())) {
+                    if !same_account(&current, session) {
+                        return Err(StorageError::AccountMismatch);
+                    }
+                }
+                Ok(())
+            }
+            Backend::Memory(state) => {
+                if let Some(current) = state.lock().unwrap().session.clone() {
+                    if !same_account(&current, session) {
+                        return Err(StorageError::AccountMismatch);
+                    }
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     pub fn update_state(&self) -> Result<Option<StoredUpdateState>, StorageError> {
-        let read = self.db.begin_read()?;
-        let table = read.open_table(UPDATE_STATE)?;
-        Ok(table.get(())?.map(|value| decode_update_state(value.value())))
+        match &self.backend {
+            Backend::Redb(db) => {
+                let read = db.begin_read()?;
+                let table = read.open_table(UPDATE_STATE)?;
+                Ok(table.get(())?.map(|value| decode_update_state(value.value())))
+            }
+            Backend::Memory(state) => Ok(state.lock().unwrap().update_state),
+        }
     }
 
     pub fn save_update_state(&self, state: StoredUpdateState) -> Result<(), StorageError> {
@@ -251,38 +300,64 @@ impl Storage {
         &self,
         merge: impl FnOnce(Option<StoredUpdateState>) -> Option<StoredUpdateState>,
     ) -> Result<(), StorageError> {
-        let write = self.db.begin_write()?;
-        let mut changed = false;
-        {
-            let mut table = write.open_table(UPDATE_STATE)?;
-            let existing = table.get(())?.map(|value| decode_update_state(value.value()));
-            if let Some(next) = merge(existing) {
-                table.insert((), update_state_value(next))?;
-                changed = true;
+        match &self.backend {
+            Backend::Redb(db) => {
+                let write = db.begin_write()?;
+                let mut changed = false;
+                {
+                    let mut table = write.open_table(UPDATE_STATE)?;
+                    let existing = table.get(())?.map(|value| decode_update_state(value.value()));
+                    if let Some(next) = merge(existing) {
+                        table.insert((), update_state_value(next))?;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    write.commit()?;
+                }
+                Ok(())
+            }
+            Backend::Memory(state) => {
+                let mut state = state.lock().unwrap();
+                if let Some(next) = merge(state.update_state) {
+                    state.update_state = Some(next);
+                }
+                Ok(())
             }
         }
-        if changed {
-            write.commit()?;
-        }
-        Ok(())
     }
 
     pub(crate) fn peer(&self, kind: PeerKind, id: i64) -> Result<Option<i64>, StorageError> {
-        let read = self.db.begin_read()?;
-        let table = read.open_table(PEERS)?;
-        Ok(table.get((kind as u8, id))?.map(|value| value.value()))
+        match &self.backend {
+            Backend::Redb(db) => {
+                let read = db.begin_read()?;
+                let table = read.open_table(PEERS)?;
+                Ok(table.get((kind as u8, id))?.map(|value| value.value()))
+            }
+            Backend::Memory(state) => Ok(state.lock().unwrap().peers.get(&(kind as u8, id)).copied()),
+        }
     }
 
     pub(crate) fn peer_count(&self) -> Result<usize, StorageError> {
-        let read = self.db.begin_read()?;
-        let table = read.open_table(PEERS)?;
-        Ok(table.len()? as usize)
+        match &self.backend {
+            Backend::Redb(db) => {
+                let read = db.begin_read()?;
+                let table = read.open_table(PEERS)?;
+                Ok(table.len()? as usize)
+            }
+            Backend::Memory(state) => Ok(state.lock().unwrap().peers.len()),
+        }
     }
 
     pub(crate) fn user_display_name(&self, user_id: i64) -> Result<Option<String>, StorageError> {
-        let read = self.db.begin_read()?;
-        let table = read.open_table(USER_NAMES)?;
-        Ok(table.get(user_id)?.map(|value| value.value().to_string()))
+        match &self.backend {
+            Backend::Redb(db) => {
+                let read = db.begin_read()?;
+                let table = read.open_table(USER_NAMES)?;
+                Ok(table.get(user_id)?.map(|value| value.value().to_string()))
+            }
+            Backend::Memory(state) => Ok(state.lock().unwrap().user_names.get(&user_id).cloned()),
+        }
     }
 
     pub(crate) fn save_peers(
@@ -293,42 +368,64 @@ impl Storage {
         if peers.peek().is_none() {
             return Ok(());
         }
-        let write = self.db.begin_write()?;
-        let mut changed = false;
-        {
-            let mut peer_table = write.open_table(PEERS)?;
-            let mut name_table = write.open_table(USER_NAMES)?;
-            for (kind, id, access_hash, name) in peers {
-                let access_hash = if kind == PeerKind::Group {
-                    Some(0)
-                } else {
-                    access_hash
-                };
-                if let Some(access_hash) = access_hash {
-                    let key = (kind as u8, id);
-                    let unchanged = peer_table
-                        .get(key)?
-                        .is_some_and(|value| value.value() == access_hash);
-                    if !unchanged {
-                        peer_table.insert(key, access_hash)?;
-                        changed = true;
+        let peers: Vec<_> = peers.collect();
+        match &self.backend {
+            Backend::Redb(db) => {
+                let write = db.begin_write()?;
+                let mut changed = false;
+                {
+                    let mut peer_table = write.open_table(PEERS)?;
+                    let mut name_table = write.open_table(USER_NAMES)?;
+                    for (kind, id, access_hash, name) in peers {
+                        let access_hash = if kind == PeerKind::Group {
+                            Some(0)
+                        } else {
+                            access_hash
+                        };
+                        if let Some(access_hash) = access_hash {
+                            let key = (kind as u8, id);
+                            let unchanged = peer_table
+                                .get(key)?
+                                .is_some_and(|value| value.value() == access_hash);
+                            if !unchanged {
+                                peer_table.insert(key, access_hash)?;
+                                changed = true;
+                            }
+                        }
+                        if let Some(name) = name {
+                            let unchanged = name_table
+                                .get(id)?
+                                .is_some_and(|value| value.value() == name);
+                            if !unchanged {
+                                name_table.insert(id, name.as_str())?;
+                                changed = true;
+                            }
+                        }
                     }
                 }
-                if let Some(name) = name {
-                    let unchanged = name_table
-                        .get(id)?
-                        .is_some_and(|value| value.value() == name);
-                    if !unchanged {
-                        name_table.insert(id, name.as_str())?;
-                        changed = true;
+                if changed {
+                    write.commit()?;
+                }
+                Ok(())
+            }
+            Backend::Memory(state) => {
+                let mut state = state.lock().unwrap();
+                for (kind, id, access_hash, name) in peers {
+                    let access_hash = if kind == PeerKind::Group {
+                        Some(0)
+                    } else {
+                        access_hash
+                    };
+                    if let Some(access_hash) = access_hash {
+                        state.peers.insert((kind as u8, id), access_hash);
+                    }
+                    if let Some(name) = name {
+                        state.user_names.insert(id, name);
                     }
                 }
+                Ok(())
             }
         }
-        if changed {
-            write.commit()?;
-        }
-        Ok(())
     }
 }
 
