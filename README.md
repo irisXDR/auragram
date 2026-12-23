@@ -25,7 +25,7 @@ along with auragram.  If not, see <http://www.gnu.org/licenses/>.
   <b>Telegram MTProto client library for Rust</b><br>
   <a href="https://irisxdr.github.io/auragram/">Documentation</a> &bull;
   <a href="https://github.com/irisXDR/auragram/issues">Issues</a> &bull;
-  <a href="https://github.com/irisXDR/auragram/blob/main/LICENSE">License</a>
+  <a href="https://github.com/irisXDR/auragram/blob/HEAD/LICENSE">License</a>
 </p>
 
 ## auragram
@@ -51,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For bot-token login, see the [complete bot example](https://github.com/irisXDR/auragram/blob/main/examples/whoami.rs). Treat session exports, `.redb` files, and backups as credentials; auragram does not encrypt them at rest. Use one database file per Telegram account and test/production environment.
+For bot-token login, see the [complete bot example](https://github.com/irisXDR/auragram/blob/HEAD/examples/whoami.rs). Treat session exports, `.redb` files, and backups as credentials; auragram does not encrypt them at rest. Use one database file per Telegram account and test/production environment.
 
 ### Key features
 
@@ -78,11 +78,10 @@ From a local checkout, use `cargo add auragram --path /path/to/auragram`. auragr
 - [Sending messages and media](https://irisxdr.github.io/auragram/start/sending.html), including [sending documents](https://irisxdr.github.io/auragram/api/send-document.html).
 - Join the official group at https://t.me/ChiheisenUnion and stay tuned for news, updates and announcements.
 
-auragram does not promise full PyroBlack API parity or exactly-once update delivery. auragram is licensed under [GNU AGPLv3 or later](https://github.com/irisXDR/auragram/blob/main/LICENSE).
+auragram does not promise full PyroBlack API parity or exactly-once update delivery. auragram is licensed under [GNU AGPLv3 or later](https://github.com/irisXDR/auragram/blob/HEAD/LICENSE).
 
 ---
 
 <p align="center">
   Made with ❤️ by <a href="https://github.com/irisXDR">@irisXDR</a>
 </p>
-
