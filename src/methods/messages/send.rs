@@ -33,7 +33,7 @@ pub async fn send_text(
     let response: types::Updates = client
         .invoke(
             &functions::MessagesSendMessage {
-                no_webpage: false,
+                no_webpage: client.params().disable_web_page_preview,
                 silent: false,
                 background: false,
                 clear_draft: false,
@@ -211,7 +211,7 @@ async fn send_message_internal(
     let response: types::Updates = client
         .invoke(
             &functions::MessagesSendMessage {
-                no_webpage: false,
+                no_webpage: client.params().disable_web_page_preview,
                 silent: false,
                 background: false,
                 clear_draft: false,

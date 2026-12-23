@@ -72,7 +72,11 @@ pub struct ClientParams {
     pub system_version: String,
     pub app_version: String,
     pub system_lang_code: String,
+    pub lang_pack: String,
     pub lang_code: String,
+    /// Disable link previews on all messages sent or edited through this
+    /// client (pyroblack's `disable_web_page_preview` per-client equivalent).
+    pub disable_web_page_preview: bool,
     pub proxy: Option<ProxyConfig>,
 }
 
@@ -83,7 +87,9 @@ impl Default for ClientParams {
             system_version: std::env::consts::OS.into(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             system_lang_code: "en".into(),
+            lang_pack: String::new(),
             lang_code: "en".into(),
+            disable_web_page_preview: false,
             proxy: None,
         }
     }
@@ -438,6 +444,10 @@ impl Client {
         client.initialize_session(&client.primary).await?;
         client.storage.save_session(client.stored())?;
         Ok(client)
+    }
+
+    pub fn params(&self) -> &ClientParams {
+        &self.params
     }
 
     pub fn stored(&self) -> &StoredSession {
@@ -1119,7 +1129,7 @@ impl Client {
                 system_version: self.params.system_version.clone(),
                 app_version: self.params.app_version.clone(),
                 system_lang_code: self.params.system_lang_code.clone(),
-                lang_pack: String::new(),
+                lang_pack: self.params.lang_pack.clone(),
                 lang_code: self.params.lang_code.clone(),
                 proxy: None,
                 params: None,

@@ -137,3 +137,57 @@ pub fn compute_password_check(
         },
     ))
 }
+
+/// The empty-password check for accounts without 2FA yet.
+pub fn empty_password_check() -> types::InputCheckPasswordSRP {
+    types::InputCheckPasswordSRP::InputCheckPasswordEmpty(types::ctor::InputCheckPasswordEmpty {})
+}
+
+/// Build `account.PasswordInputSettings` for setting/removing 2FA.
+/// `current_algo` must come from the live `account.Password` state — the
+/// group constants (g, p) are per-account. `new_password: None` removes 2FA.
+pub fn build_new_settings(
+    current_algo: Option<&types::PasswordKdfAlgo>,
+    new_password: Option<&str>,
+    hint: &str,
+) -> Result<types::AccountPasswordInputSettings, PasswordError> {
+    use rand::RngCore;
+
+    let (new_algo, new_hash) = match new_password {
+        Some(password) => {
+            let types::PasswordKdfAlgo::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(
+                current,
+            ) = current_algo.ok_or(PasswordError::MissingSrpFields)?
+            else {
+                return Err(PasswordError::UnsupportedAlgorithm);
+            };
+            let mut salt1 = vec![0u8; 32];
+            let mut salt2 = vec![0u8; 32];
+            rand::rng().fill_bytes(&mut salt1);
+            rand::rng().fill_bytes(&mut salt2);
+            let algo = types::ctor::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow {
+                salt1: TlBytes(salt1),
+                salt2: TlBytes(salt2),
+                g: current.g,
+                p: current.p.clone(),
+            };
+            let hash = password_hash(&algo, password);
+            (
+                Some(types::PasswordKdfAlgo::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(
+                    algo,
+                )),
+                Some(TlBytes(hash.to_vec())),
+            )
+        }
+        None => (None, None),
+    };
+    Ok(types::AccountPasswordInputSettings::AccountPasswordInputSettings(
+        types::ctor::AccountPasswordInputSettings {
+            new_algo: new_algo.map(Box::new),
+            new_password_hash: new_hash,
+            hint: Some(hint.to_string()),
+            email: None,
+            new_secure_settings: None,
+        },
+    ))
+}
