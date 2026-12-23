@@ -25,6 +25,25 @@ use std::time::Duration;
 use super::history::get_messages_for_peer;
 use super::send::send_input_media;
 
+/// Increment view counters on channel posts — the AutoView primitive.
+pub async fn view_messages(
+    client: Arc<Client>,
+    peer: types::InputPeer,
+    message_ids: Vec<i32>,
+) -> Result<(), ClientError> {
+    let _: Vec<types::MessageViews> = client
+        .invoke(
+            &functions::MessagesGetMessagesViews {
+                peer: Box::new(peer),
+                id: message_ids,
+                increment: true,
+            },
+            Duration::from_secs(20),
+        )
+        .await?;
+    Ok(())
+}
+
 pub async fn answer_callback_query(
     client: Arc<Client>,
     query_id: i64,
@@ -455,7 +474,7 @@ pub async fn stop_poll(
     client
         .invoke(
             &functions::MessagesEditMessage {
-                no_webpage: false,
+                no_webpage: client.params().disable_web_page_preview,
                 invert_media: false,
                 peer: Box::new(peer),
                 id: message_id,
