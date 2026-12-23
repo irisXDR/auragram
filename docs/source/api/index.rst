@@ -22,6 +22,11 @@
 API reference
 =============
 
+.. toctree::
+   :maxdepth: 2
+
+   sending
+
 The linked Rustdoc is generated from the same checkout as this guide.
 
 - `auragram crate <../rustdoc/auragram/index.html>`_

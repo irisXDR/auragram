@@ -64,7 +64,7 @@ pub async fn edit_message_reply_markup(
     let _: types::Updates = client
         .invoke(
             &functions::MessagesEditMessage {
-                no_webpage: false,
+                no_webpage: client.params().disable_web_page_preview,
                 invert_media: false,
                 peer: Box::new(peer),
                 id: message_id,
@@ -113,7 +113,7 @@ pub async fn edit_message_caption_entities(
     let _: types::Updates = client
         .invoke(
             &functions::MessagesEditMessage {
-                no_webpage: false,
+                no_webpage: client.params().disable_web_page_preview,
                 invert_media: false,
                 peer: Box::new(peer),
                 id: message_id,
@@ -142,7 +142,7 @@ pub async fn edit_message_media(
     let _: types::Updates = client
         .invoke(
             &functions::MessagesEditMessage {
-                no_webpage: false,
+                no_webpage: client.params().disable_web_page_preview,
                 invert_media: false,
                 peer: Box::new(peer),
                 id: message_id,
@@ -167,7 +167,7 @@ pub async fn edit_text(
     message_id: i32,
     text: impl Into<String>,
 ) -> Result<(), ClientError> {
-    edit_text_internal(client, peer, message_id, text.into(), None).await
+    edit_text_internal(client, peer, message_id, text.into(), None, None).await
 }
 
 pub async fn edit_text_with_entities(
@@ -177,7 +177,7 @@ pub async fn edit_text_with_entities(
     text: impl Into<String>,
     entities: Vec<types::MessageEntity>,
 ) -> Result<(), ClientError> {
-    edit_text_internal(client, peer, message_id, text.into(), Some(entities)).await
+    edit_text_internal(client, peer, message_id, text.into(), Some(entities), None).await
 }
 
 pub async fn edit_markdown(
@@ -187,7 +187,7 @@ pub async fn edit_markdown(
     markdown: impl AsRef<str>,
 ) -> Result<(), ClientError> {
     let parsed = parse_markdown(markdown.as_ref());
-    edit_text_internal(client, peer, message_id, parsed.text, Some(parsed.entities)).await
+    edit_text_internal(client, peer, message_id, parsed.text, Some(parsed.entities), None).await
 }
 
 pub async fn edit_html(
@@ -197,7 +197,7 @@ pub async fn edit_html(
     html: impl AsRef<str>,
 ) -> Result<(), ClientError> {
     let parsed = parse_html(html.as_ref());
-    edit_text_internal(client, peer, message_id, parsed.text, Some(parsed.entities)).await
+    edit_text_internal(client, peer, message_id, parsed.text, Some(parsed.entities), None).await
 }
 
 async fn edit_text_internal(
@@ -206,17 +206,18 @@ async fn edit_text_internal(
     message_id: i32,
     text: String,
     entities: Option<Vec<types::MessageEntity>>,
+    reply_markup: Option<types::ReplyMarkup>,
 ) -> Result<(), ClientError> {
     let _: types::Updates = client
         .invoke(
             &functions::MessagesEditMessage {
-                no_webpage: false,
+                no_webpage: client.params().disable_web_page_preview,
                 invert_media: false,
                 peer: Box::new(peer),
                 id: message_id,
                 message: Some(text),
                 media: None,
-                reply_markup: None,
+                reply_markup: reply_markup.map(Box::new),
                 entities,
                 schedule_date: None,
                 schedule_repeat_period: None,
@@ -227,6 +228,19 @@ async fn edit_text_internal(
         )
         .await?;
     Ok(())
+}
+
+/// Edit a message's text (HTML) and inline keyboard in one call — the
+/// standard bot UI update path.
+pub async fn edit_html_with_markup(
+    client: Arc<Client>,
+    peer: types::InputPeer,
+    message_id: i32,
+    html: impl AsRef<str>,
+    reply_markup: types::ReplyMarkup,
+) -> Result<(), ClientError> {
+    let parsed = parse_html(html.as_ref());
+    edit_text_internal(client, peer, message_id, parsed.text, Some(parsed.entities), Some(reply_markup)).await
 }
 
 pub async fn set_pinned(

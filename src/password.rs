@@ -58,6 +58,20 @@ fn bytes(value: &BigUint) -> Vec<u8> {
     value.to_bytes_be()
 }
 
+/// SRP values are fixed-width 256-byte big-endian in Telegram's protocol
+/// (pyroblack's itob is `i.to_bytes(256, "big")` — k, the M1 inputs and the
+/// transmitted A all use the padded form; minimal-length encoding makes the
+/// server compute a different M1 and reject correct passwords).
+fn bytes256(value: &BigUint) -> Vec<u8> {
+    let raw = value.to_bytes_be();
+    if raw.len() >= 256 {
+        return raw;
+    }
+    let mut padded = vec![0u8; 256 - raw.len()];
+    padded.extend_from_slice(&raw);
+    padded
+}
+
 fn password_hash(
     algo: &types::ctor::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow,
     password: &str,
@@ -89,7 +103,7 @@ pub fn compute_password_check(
     let p_bytes = algo.p.0.clone();
     let p = bigint(&p_bytes);
     let g = BigUint::from(algo.g as u32);
-    let g_bytes = bytes(&g);
+    let g_bytes = bytes256(&g);
     let b_bytes = srp_b.0.clone();
     let b = bigint(&b_bytes);
     let x_bytes = password_hash(algo, password);
@@ -103,7 +117,7 @@ pub fn compute_password_check(
         rand::rng().fill_bytes(&mut random);
         let a = bigint(&random);
         let a_pub = g.modpow(&a, &p);
-        let a_pub_bytes = bytes(&a_pub);
+        let a_pub_bytes = bytes256(&a_pub);
         let u = bigint(&sha256(&[&a_pub_bytes, &b_bytes]));
         if !u.is_zero() {
             break (a_pub_bytes, a, u);
@@ -118,7 +132,7 @@ pub fn compute_password_check(
     let ux = u * x;
     let exponent = a_random + ux;
     let s = g_b.modpow(&exponent, &p);
-    let s_bytes = bytes(&s);
+    let s_bytes = bytes256(&s);
     let k_bytes = sha256(&[&s_bytes]);
     let m1 = sha256(&[
         &xor(sha256(&[&p_bytes]), sha256(&[&g_bytes])),
@@ -134,6 +148,60 @@ pub fn compute_password_check(
             srp_id,
             a: TlBytes(a_bytes),
             m1: TlBytes(m1.to_vec()),
+        },
+    ))
+}
+
+/// The empty-password check for accounts without 2FA yet.
+pub fn empty_password_check() -> types::InputCheckPasswordSRP {
+    types::InputCheckPasswordSRP::InputCheckPasswordEmpty(types::ctor::InputCheckPasswordEmpty {})
+}
+
+/// Build `account.PasswordInputSettings` for setting/removing 2FA.
+/// `current_algo` must come from the live `account.Password` state — the
+/// group constants (g, p) are per-account. `new_password: None` removes 2FA.
+pub fn build_new_settings(
+    current_algo: Option<&types::PasswordKdfAlgo>,
+    new_password: Option<&str>,
+    hint: &str,
+) -> Result<types::AccountPasswordInputSettings, PasswordError> {
+    use rand::RngCore;
+
+    let (new_algo, new_hash) = match new_password {
+        Some(password) => {
+            let types::PasswordKdfAlgo::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(
+                current,
+            ) = current_algo.ok_or(PasswordError::MissingSrpFields)?
+            else {
+                return Err(PasswordError::UnsupportedAlgorithm);
+            };
+            let mut salt1 = vec![0u8; 32];
+            let mut salt2 = vec![0u8; 32];
+            rand::rng().fill_bytes(&mut salt1);
+            rand::rng().fill_bytes(&mut salt2);
+            let algo = types::ctor::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow {
+                salt1: TlBytes(salt1),
+                salt2: TlBytes(salt2),
+                g: current.g,
+                p: current.p.clone(),
+            };
+            let hash = password_hash(&algo, password);
+            (
+                Some(types::PasswordKdfAlgo::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(
+                    algo,
+                )),
+                Some(TlBytes(hash.to_vec())),
+            )
+        }
+        None => (None, None),
+    };
+    Ok(types::AccountPasswordInputSettings::AccountPasswordInputSettings(
+        types::ctor::AccountPasswordInputSettings {
+            new_algo: new_algo.map(Box::new),
+            new_password_hash: new_hash,
+            hint: Some(hint.to_string()),
+            email: None,
+            new_secure_settings: None,
         },
     ))
 }

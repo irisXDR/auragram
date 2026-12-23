@@ -43,6 +43,7 @@ Start with :doc:`intro/quickstart` for a working bot example, or browse the :doc
 
    start/auth
    start/invoking
+   start/sending
    start/updates
    start/errors
 

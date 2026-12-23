@@ -26,7 +26,7 @@ auragram is released as one crate. The source tree keeps the same domain boundar
 
 - ``src/client`` and ``src/methods``: client connection, sign-in, and domain helpers for chats, users, messages, and other Telegram features.
 - ``src/filters.rs``, ``src/handlers.rs``, and ``src/dispatcher.rs``: update filtering, handler context, and dispatch.
-- ``src/model``, ``src/parser``, and ``src/storage``: high-level data types, message formatting, and session storage. Each ``Storage`` has a 1 MiB redb page-cache budget (not an RSS cap), avoids duplicate peer maps and preload scans, and is shared through one ``Arc`` database instance.
+- ``src/model``, ``src/parser``, and ``src/storage``: high-level data types, message formatting, and session storage. A single-account redb database has a 1 MiB page-cache budget. Fleet deployments can share one redb instance and an 8 MiB default budget across account-scoped handles. These budgets are not RSS caps. Both disk-backed modes avoid in-memory peer maps and preload scans.
 - ``src/transfers``: file upload, download, and range streaming.
 - ``src/mtproto`` and ``src/tl``: transport, protocol sessions, TL encoding, and generated Telegram types and functions.
 - ``schema`` and ``examples/tl-codegen``: upstream schema inputs and the development-only generator.

@@ -163,6 +163,9 @@ pub struct UploadedFile {
     pub parts: i32,
 }
 
+/// Upload a local file without sending a message.
+///
+/// Pass the result to a helper such as [`send_uploaded_document_to_with_caption`].
 pub async fn upload_file(
     client: Arc<Client>,
     path: impl AsRef<Path>,
@@ -314,6 +317,9 @@ async fn invoke_bool_with_retries(
     }
 }
 
+/// A document or downloadable photo extracted from a Telegram message.
+///
+/// `id` identifies the media. Use `message_id` for message operations such as edits.
 #[derive(Debug, Clone)]
 pub struct SentDocument {
     pub id: i64,
@@ -385,6 +391,8 @@ pub struct DownloadSource {
     pub refresh: Option<DocumentRefresh>,
 }
 
+/// Upload a file to a user's Saved Messages with an explicit filename and no caption.
+/// Use [`send_document_to`] to specify a destination.
 pub async fn send_document(
     client: Arc<Client>,
     path: impl AsRef<Path>,
@@ -403,6 +411,11 @@ fn path_file_name(path: &Path) -> String {
         .to_string()
 }
 
+/// Upload a local file and send it to a chat as a document.
+///
+/// The displayed filename comes from `path`. Pass the MIME type and a plain-text
+/// caption explicitly; use an empty caption for none. For a custom filename,
+/// call [`upload_file`] then [`send_uploaded_document_to_with_caption`].
 pub async fn send_document_to(
     client: Arc<Client>,
     path: impl AsRef<Path>,
@@ -533,6 +546,7 @@ pub async fn send_uploaded_document_to(
     .await
 }
 
+/// Send a previously uploaded file as a document with a filename and caption.
 pub async fn send_uploaded_document_to_with_caption(
     client: Arc<Client>,
     uploaded: UploadedFile,
@@ -873,6 +887,9 @@ async fn send_uploaded_audio_kind_to(
     send_media_document(client, peer, media, caption).await
 }
 
+/// Send an existing Telegram document without uploading it again.
+///
+/// Use a document reference from the same account; file references can expire.
 pub async fn send_existing_document(
     client: Arc<Client>,
     peer: types::InputPeer,

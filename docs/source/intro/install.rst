@@ -28,7 +28,7 @@ After the crates.io release:
 
 .. code-block:: bash
 
-   cargo add auragram@1.0.0
+   cargo add auragram@1.0.1
    cargo add tokio --features macros,rt-multi-thread
 
 Before publication, use a checkout:

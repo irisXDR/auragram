@@ -91,3 +91,37 @@ pub async fn get_user_photos(
         )
         .await
 }
+
+/// Upload a small file part-wise and return the `InputFile` handle —
+/// the profile-photo upload path.
+pub async fn upload_small_file(
+    client: Arc<Client>,
+    data: Vec<u8>,
+    name: &str,
+) -> Result<types::InputFile, ClientError> {
+    use rand::RngCore;
+    let file_id: i64 = rand::rng().next_u64() as i64;
+    const CHUNK: usize = 512 * 1024;
+    let total_parts = data.len().div_ceil(CHUNK).max(1) as i32;
+    for (index, chunk) in data.chunks(CHUNK).enumerate() {
+        let ok: bool = client
+            .invoke(
+                &functions::UploadSaveFilePart {
+                    file_id,
+                    file_part: index as i32,
+                    bytes: crate::tl::primitives::TlBytes(chunk.to_vec()),
+                },
+                Duration::from_secs(20),
+            )
+            .await?;
+        if !ok {
+            return Err(ClientError::UnexpectedResponse);
+        }
+    }
+    Ok(types::InputFile::InputFile(types::ctor::InputFile {
+        id: file_id,
+        parts: total_parts,
+        name: name.to_string(),
+        md5_checksum: String::new(),
+    }))
+}
