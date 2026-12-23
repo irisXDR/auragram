@@ -140,6 +140,13 @@ impl PhoneLogin {
         &self.phone_code_hash
     }
 
+    /// The underlying unauthorized client the login is running on — needed to
+    /// invoke RPCs mid-flow (password state fetch, resend) and for retrying a
+    /// wrong code on the same auth session without re-sending it.
+    pub fn client(&self) -> &Arc<Client> {
+        &self.client
+    }
+
     pub async fn sign_in(self, phone_code: &str) -> Result<Arc<Client>, ClientError> {
         let authorization = self.invoke_sign_in(phone_code).await?;
         self.finish_authorization(authorization).await
@@ -242,7 +249,7 @@ impl PhoneLogin {
         self.finish_authorization(authorization).await
     }
 
-    async fn invoke_sign_in(
+    pub async fn invoke_sign_in(
         &self,
         phone_code: &str,
     ) -> Result<types::AuthAuthorization, ClientError> {
@@ -261,7 +268,7 @@ impl PhoneLogin {
             .await?)
     }
 
-    async fn finish_authorization(
+    pub async fn finish_authorization(
         self,
         authorization: types::AuthAuthorization,
     ) -> Result<Arc<Client>, ClientError> {
@@ -295,6 +302,49 @@ impl PhoneLogin {
 
     pub fn api_hash(&self) -> &str {
         &self.api_hash
+    }
+}
+
+impl PhoneLogin {
+    /// Connect to a DC with a fresh auth key, no login performed — the base
+    /// for passkey assertions, QR login and other alternate auth flows.
+    pub async fn connect_unauthorized(
+        storage: Arc<Storage>,
+        api_id: i32,
+        dc_id: u8,
+        params: ClientParams,
+    ) -> Result<Arc<Client>, ClientError> {
+        unauthorized_client(storage, api_id, dc_id, params).await
+    }
+
+    /// Finish ANY authorization (passkey, QR, sign-in) on a client produced
+    /// by connect_unauthorized — binds the user id into the stored session.
+    pub async fn finalize_authorization(
+        client: &Arc<Client>,
+        authorization: types::AuthAuthorization,
+    ) -> Result<Arc<Client>, ClientError> {
+        let user_id = match authorization {
+            types::AuthAuthorization::AuthAuthorization(value) => match *value.user {
+                types::User::User(user) => user.id as u64,
+                types::User::UserEmpty(_) => return Err(ClientError::UnexpectedResponse),
+            },
+            types::AuthAuthorization::AuthAuthorizationSignUpRequired(_) => {
+                return Err(ClientError::UnexpectedResponse);
+            }
+        };
+        let stored = StoredSession {
+            user_id,
+            ..client.stored().clone()
+        };
+        let finalized = Arc::new(Client::with_primary(
+            client.storage.clone(),
+            stored,
+            client.params().clone(),
+            client.primary.clone(),
+        ));
+        finalized.initialize_session(&finalized.primary).await?;
+        finalized.storage.save_session(finalized.stored())?;
+        Ok(finalized)
     }
 }
 
