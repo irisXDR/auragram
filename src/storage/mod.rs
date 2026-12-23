@@ -117,6 +117,25 @@ fn update_state_value(state: StoredUpdateState) -> (i32, i32, i32, i32) {
 }
 
 impl Storage {
+    /// Ephemeral storage backed by memory only — for fleets whose sessions
+    /// are persisted externally (e.g. a central database) and where per-client
+    /// files on disk are pure overhead. Update state and the peer cache live
+    /// for the lifetime of the process only.
+    pub fn in_memory() -> Result<Self, StorageError> {
+        let db = Database::builder()
+            .set_cache_size(PAGE_CACHE_BYTES)
+            .create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let write = db.begin_write()?;
+        {
+            let _session = write.open_table(SESSION)?;
+            let _update_state = write.open_table(UPDATE_STATE)?;
+            let _peers = write.open_table(PEERS)?;
+            let _user_names = write.open_table(USER_NAMES)?;
+        }
+        write.commit()?;
+        Ok(Self { db })
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
