@@ -75,6 +75,7 @@ From a local checkout, use `cargo add auragram --path /path/to/auragram`. auragr
 
 - Check out the docs at https://irisXDR.github.io/auragram to learn more about auragram, get started right
   away and discover more in-depth material for building your client applications.
+- [Sending messages and media](https://irisxdr.github.io/auragram/start/sending.html), including [sending documents](https://irisxdr.github.io/auragram/api/send-document.html).
 - Join the official group at https://t.me/ChiheisenUnion and stay tuned for news, updates and announcements.
 
 auragram does not promise full PyroBlack API parity or exactly-once update delivery. auragram is licensed under [GNU AGPLv3 or later](https://github.com/irisXDR/auragram/blob/main/LICENSE).

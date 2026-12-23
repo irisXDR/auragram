@@ -22,6 +22,8 @@
 Media transfers
 ===============
 
-Use ``auragram::transfers`` for upload, download, and range streams. ``TransferOptions`` controls worker count, part and chunk sizes, timeout, and optional admission through a ``MemoryGate``. Start with the defaults and tune against your process's actual memory and Telegram limits.
+To upload and **send** a file to a chat, start with :doc:`../api/send-document`. For other media types, see :doc:`../api/sending`.
+
+Use ``auragram::transfers`` for upload, download, and range streams. ``TransferOptions`` controls worker count, part and chunk sizes, and timeout. A ``MemoryGate`` can bound in-flight download chunks across streams. Start with the defaults and tune against your process's actual memory use and Telegram limits.
 
 File references are scoped to the account that resolved them. Resolve locations separately for each account in a multi-source download. For channel media, supply ``DocumentRefresh`` on supported paths so an expired file reference can be refreshed without switching media.
