@@ -58,6 +58,20 @@ fn bytes(value: &BigUint) -> Vec<u8> {
     value.to_bytes_be()
 }
 
+/// SRP values are fixed-width 256-byte big-endian in Telegram's protocol
+/// (pyroblack's itob is `i.to_bytes(256, "big")` — k, the M1 inputs and the
+/// transmitted A all use the padded form; minimal-length encoding makes the
+/// server compute a different M1 and reject correct passwords).
+fn bytes256(value: &BigUint) -> Vec<u8> {
+    let raw = value.to_bytes_be();
+    if raw.len() >= 256 {
+        return raw;
+    }
+    let mut padded = vec![0u8; 256 - raw.len()];
+    padded.extend_from_slice(&raw);
+    padded
+}
+
 fn password_hash(
     algo: &types::ctor::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow,
     password: &str,
@@ -89,7 +103,7 @@ pub fn compute_password_check(
     let p_bytes = algo.p.0.clone();
     let p = bigint(&p_bytes);
     let g = BigUint::from(algo.g as u32);
-    let g_bytes = bytes(&g);
+    let g_bytes = bytes256(&g);
     let b_bytes = srp_b.0.clone();
     let b = bigint(&b_bytes);
     let x_bytes = password_hash(algo, password);
@@ -103,7 +117,7 @@ pub fn compute_password_check(
         rand::rng().fill_bytes(&mut random);
         let a = bigint(&random);
         let a_pub = g.modpow(&a, &p);
-        let a_pub_bytes = bytes(&a_pub);
+        let a_pub_bytes = bytes256(&a_pub);
         let u = bigint(&sha256(&[&a_pub_bytes, &b_bytes]));
         if !u.is_zero() {
             break (a_pub_bytes, a, u);
@@ -118,7 +132,7 @@ pub fn compute_password_check(
     let ux = u * x;
     let exponent = a_random + ux;
     let s = g_b.modpow(&exponent, &p);
-    let s_bytes = bytes(&s);
+    let s_bytes = bytes256(&s);
     let k_bytes = sha256(&[&s_bytes]);
     let m1 = sha256(&[
         &xor(sha256(&[&p_bytes]), sha256(&[&g_bytes])),
