@@ -31,16 +31,41 @@ pub async fn view_messages(
     peer: types::InputPeer,
     message_ids: Vec<i32>,
 ) -> Result<(), ClientError> {
+    view_messages_read(client, peer, message_ids, false).await
+}
+
+/// `view_messages` with optional force-read — pyroblack parity: the read
+/// clears the channel's unread badge up to the newest viewed message, the
+/// way a human actually opening the channel would.
+pub async fn view_messages_read(
+    client: Arc<Client>,
+    peer: types::InputPeer,
+    message_ids: Vec<i32>,
+    force_read: bool,
+) -> Result<(), ClientError> {
     let _: Vec<types::MessageViews> = client
         .invoke(
             &functions::MessagesGetMessagesViews {
-                peer: Box::new(peer),
-                id: message_ids,
+                peer: Box::new(peer.clone()),
+                id: message_ids.clone(),
                 increment: true,
             },
             Duration::from_secs(20),
         )
         .await?;
+    if force_read {
+        if let Some(max_id) = message_ids.iter().copied().max() {
+            let _ = client
+                .invoke::<_, types::MessagesAffectedMessages>(
+                    &functions::MessagesReadHistory {
+                        peer: Box::new(peer),
+                        max_id,
+                    },
+                    Duration::from_secs(15),
+                )
+                .await;
+        }
+    }
     Ok(())
 }
 
@@ -206,12 +231,26 @@ pub async fn send_reactions(
     reactions: Vec<types::Reaction>,
     big: bool,
 ) -> Result<(), ClientError> {
+    send_reactions_recent(client, peer, message_id, reactions, big, false).await
+}
+
+/// `send_reactions` with control over the recent-reactions list — pyroblack
+/// parity: engagement reactions pass `add_to_recent` so the emoji lands in
+/// the account's recents, the way a human tap does.
+pub async fn send_reactions_recent(
+    client: Arc<Client>,
+    peer: types::InputPeer,
+    message_id: i32,
+    reactions: Vec<types::Reaction>,
+    big: bool,
+    add_to_recent: bool,
+) -> Result<(), ClientError> {
     let reaction = (!reactions.is_empty()).then_some(reactions);
     let _: types::Updates = client
         .invoke(
             &functions::MessagesSendReaction {
                 big,
-                add_to_recent: false,
+                add_to_recent,
                 peer: Box::new(peer),
                 msg_id: message_id,
                 reaction,
