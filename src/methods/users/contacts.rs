@@ -229,7 +229,61 @@ pub async fn resolve_peer(
             if let Some(input) = client.input_peer(id) {
                 return Ok(input);
             }
-            client.refresh_dialog_peers(100).await?;
+            // pyroblack resolve_peer parity: fetch the peer directly with
+            // access_hash 0 — the server resolves membership itself, and the
+            // response carries the real access hash. Crucially these three
+            // are bot-legal, unlike messages.GetDialogs which bots cannot
+            // call at all (BOT_METHOD_INVALID).
+            if id >= 0 {
+                let users: Vec<types::User> = client
+                    .invoke(
+                        &functions::UsersGetUsers {
+                            id: vec![types::InputUser::InputUser(types::ctor::InputUser {
+                                user_id: id,
+                                access_hash: 0,
+                            })],
+                        },
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    .map_err(|_| ClientError::UnknownPeer(id))?;
+                client.cache_users(&users);
+                return client.input_peer(id).ok_or(ClientError::UnknownPeer(id));
+            }
+            let channel_id = if id < -1_000_000_000_000 {
+                -id - 1_000_000_000_000
+            } else {
+                -id
+            };
+            let response: types::MessagesChats = if id < -1_000_000_000_000 {
+                client
+                    .invoke(
+                        &functions::ChannelsGetChannels {
+                            id: vec![types::InputChannel::InputChannel(types::ctor::InputChannel {
+                                channel_id,
+                                access_hash: 0,
+                            })],
+                        },
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    .map_err(|_| ClientError::UnknownPeer(id))?
+            } else {
+                client
+                    .invoke(
+                        &functions::MessagesGetChats {
+                            id: vec![-id],
+                        },
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    .map_err(|_| ClientError::UnknownPeer(id))?
+            };
+            match &response {
+                types::MessagesChats::MessagesChats(value) => client.cache_chats(&value.chats),
+                types::MessagesChats::MessagesChatsSlice(value) => client.cache_chats(&value.chats),
+                _ => {}
+            }
             client.input_peer(id).ok_or(ClientError::UnknownPeer(id))
         }
     }
