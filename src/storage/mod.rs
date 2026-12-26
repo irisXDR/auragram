@@ -81,8 +81,50 @@ pub struct StoredUpdateState {
 struct MemoryState {
     session: Option<StoredSession>,
     update_state: Option<StoredUpdateState>,
-    peers: std::collections::HashMap<(u8, i64), i64>,
-    user_names: std::collections::HashMap<i64, String>,
+    peers: std::collections::HashMap<(u8, i64), (i64, u64)>,
+    user_names: std::collections::HashMap<i64, (String, u64)>,
+    clock: u64,
+}
+
+/// In-memory peer/name caches are LRU-bounded: an account in busy groups
+/// otherwise accumulates an entry for every user it ever sees in an update
+/// frame, leaking ~2 MB/hour per fleet of ~100 accounts. 4096 entries per
+/// map is far above the hot set of any real account; evicted peers simply
+/// re-resolve through the bot-legal direct fetch on next use.
+const MEMORY_PEER_CAP: usize = 4096;
+const MEMORY_NAME_CAP: usize = 4096;
+
+impl MemoryState {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn evict_peers_if_needed(&mut self) {
+        if self.peers.len() <= MEMORY_PEER_CAP {
+            return;
+        }
+        let target = MEMORY_PEER_CAP * 3 / 4;
+        let mut by_age: Vec<((u8, i64), u64)> =
+            self.peers.iter().map(|(k, (_, stamp))| (*k, *stamp)).collect();
+        by_age.sort_unstable_by_key(|(_, stamp)| *stamp);
+        for (key, _) in by_age.into_iter().take(self.peers.len() - target) {
+            self.peers.remove(&key);
+        }
+    }
+
+    fn evict_names_if_needed(&mut self) {
+        if self.user_names.len() <= MEMORY_NAME_CAP {
+            return;
+        }
+        let target = MEMORY_NAME_CAP * 3 / 4;
+        let mut by_age: Vec<(i64, u64)> =
+            self.user_names.iter().map(|(k, (_, stamp))| (*k, *stamp)).collect();
+        by_age.sort_unstable_by_key(|(_, stamp)| *stamp);
+        for (key, _) in by_age.into_iter().take(self.user_names.len() - target) {
+            self.user_names.remove(&key);
+        }
+    }
 }
 
 enum Backend {
@@ -441,7 +483,16 @@ impl Storage {
                     .get((account.key(), kind as u8, id))?
                     .map(|value| value.value()))
             }
-            Backend::Memory(state) => Ok(state.lock().unwrap().peers.get(&(kind as u8, id)).copied()),
+            Backend::Memory(state) => {
+                let mut state = state.lock().unwrap();
+                let stamp = state.tick();
+                if let Some(entry) = state.peers.get_mut(&(kind as u8, id)) {
+                    entry.1 = stamp;
+                    Ok(Some(entry.0))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -477,7 +528,16 @@ impl Storage {
                     .get((account.key(), user_id))?
                     .map(|value| value.value().to_string()))
             }
-            Backend::Memory(state) => Ok(state.lock().unwrap().user_names.get(&user_id).cloned()),
+            Backend::Memory(state) => {
+                let mut state = state.lock().unwrap();
+                let stamp = state.tick();
+                if let Some(entry) = state.user_names.get_mut(&user_id) {
+                    entry.1 = stamp;
+                    Ok(Some(entry.0.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -520,13 +580,16 @@ impl Storage {
                     } else {
                         access_hash
                     };
+                    let stamp = state.tick();
                     if let Some(access_hash) = access_hash {
-                        state.peers.insert((kind as u8, id), access_hash);
+                        state.peers.insert((kind as u8, id), (access_hash, stamp));
                     }
                     if let Some(name) = name {
-                        state.user_names.insert(id, name);
+                        state.user_names.insert(id, (name, stamp));
                     }
                 }
+                state.evict_peers_if_needed();
+                state.evict_names_if_needed();
                 Ok(())
             }
         }
