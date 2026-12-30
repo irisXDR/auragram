@@ -26,16 +26,22 @@ mod generator;
 fn main() -> Result<()> {
     let mut inputs = Vec::new();
     let mut output: Option<PathBuf> = None;
+    let mut output_dir: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--out" || arg == "-o" {
             output = Some(PathBuf::from(args.next().context("missing output path")?));
+        } else if arg == "--out-dir" {
+            output_dir = Some(PathBuf::from(args.next().context("missing output directory")?));
         } else {
             inputs.push(PathBuf::from(arg));
         }
     }
-    if inputs.is_empty() {
-        bail!("usage: auragram-tl-codegen <schema.tl>... --out generated.rs");
+    if inputs.is_empty() || (output.is_some() && output_dir.is_some()) {
+        bail!(
+            "usage: auragram-tl-codegen <schema.tl>... --out-dir src/tl\n       \
+             auragram-tl-codegen <schema.tl>... --out generated.rs   (everything in one file)"
+        );
     }
     let schema = generator::parse_files(&inputs)?;
     eprintln!(
@@ -43,6 +49,9 @@ fn main() -> Result<()> {
         schema.constructors.len(),
         schema.functions.len()
     );
+    if let Some(dir) = output_dir {
+        return write_split(&schema, &dir);
+    }
     let generated = generator::generate_rust(&schema)?;
     if let Some(output) = output {
         std::fs::write(&output, generated)
@@ -50,5 +59,30 @@ fn main() -> Result<()> {
     } else {
         print!("{generated}");
     }
+    Ok(())
+}
+
+/// Write `generated.rs` and the parts it includes under `dir`. The parts
+/// directory is rebuilt from scratch so a namespace that left the schema does
+/// not leave its old file behind.
+fn write_split(schema: &generator::Schema, dir: &std::path::Path) -> Result<()> {
+    let files = generator::generate_rust_files(schema)?;
+    let parts = dir.join(generator::PARTS_DIR);
+    if parts.exists() {
+        std::fs::remove_dir_all(&parts)
+            .with_context(|| format!("failed clearing {}", parts.display()))?;
+    }
+    for file in &files {
+        let path = dir.join(&file.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed creating {}", parent.display()))?;
+        }
+        std::fs::write(&path, &file.source)
+            .with_context(|| format!("failed writing {}", path.display()))?;
+        // One path per line, so the list can be piped straight to rustfmt.
+        println!("{}", path.display());
+    }
+    eprintln!("wrote {} files under {}", files.len(), dir.display());
     Ok(())
 }

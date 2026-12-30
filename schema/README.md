@@ -25,3 +25,14 @@ along with auragram.  If not, see <http://www.gnu.org/licenses/>.
 The input schema retains the Telegram Desktop and TDLib source URLs in `main_api.tl`. The same file marks the layer 228 compatibility constructors retained from PyroBlack. These references are preserved in the published `auragram` source archive.
 
 auragram's AGPLv3 licensing does not change the license of upstream material. See each upstream repository for the terms that apply to its contributions. The GPLv3 and LGPLv3 texts in `LICENSES/` are retained for material previously distributed under those terms, not as an alternative license for new auragram code.
+
+## Regenerating the Rust types
+
+`src/tl/generated.rs` and the files under `src/tl/generated/` are written by the generator in `examples/tl-codegen`. The schema files are read in this order, and the output is formatted with rustfmt:
+
+```sh
+cargo run --example tl-codegen -- schema/auth_key.tl schema/sys_msgs.tl schema/main_api.tl --out-dir src/tl | xargs rustfmt --edition 2024
+```
+
+`generated.rs` only declares the modules and includes the parts. There is one part per TL namespace, and one per first letter for names without a namespace. The `generated` directory is rebuilt on every run, so do not keep hand-written files in it.
+
