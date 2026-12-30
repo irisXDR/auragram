@@ -22,16 +22,16 @@
 Installation
 ============
 
-auragram requires Rust 1.85 or newer and the system linker already required for Rust on the host platform. Session persistence uses pure-Rust redb rather than bundled SQLite. The auragram crate includes the client, transfer helpers, MTProto runtime, and Telegram TL types.
+auragram requires Rust 1.89 or newer and the system linker already required for Rust on the host platform. Session persistence uses pure-Rust redb rather than bundled SQLite. The auragram crate includes the client, transfer helpers, MTProto runtime, and Telegram TL types.
 
-After the crates.io release:
+From crates.io:
 
 .. code-block:: bash
 
-   cargo add auragram@1.0.1
+   cargo add auragram@1.1.0
    cargo add tokio --features macros,rt-multi-thread
 
-Before publication, use a checkout:
+To install from a local checkout:
 
 .. code-block:: bash
 

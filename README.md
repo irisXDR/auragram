@@ -62,17 +62,18 @@ For bot-token login, see the [complete bot example](https://github.com/irisXDR/a
 
 ### Installing
 
-After the crates.io release:
+From crates.io:
 
 ```sh
-cargo add auragram@1.0.1
+cargo add auragram@1.1.0
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-From a local checkout, use `cargo add auragram --path /path/to/auragram`. auragram requires Rust 1.85 or newer. Session persistence uses pure-Rust redb rather than bundled SQLite. The client, transfer helpers, MTProto runtime, and Telegram TL types are all included in the same crate.
+From a local checkout, use `cargo add auragram --path /path/to/auragram`. auragram requires Rust 1.89 or newer. Session persistence uses pure-Rust redb rather than bundled SQLite. The client, transfer helpers, MTProto runtime, and Telegram TL types are all included in the same crate.
 
 ### Resources
 
+- See the [changelog](CHANGELOG.md) for changes and upgrade notes.
 - Check out the docs at https://irisXDR.github.io/auragram to learn more about auragram, get started right
   away and discover more in-depth material for building your client applications.
 - [Sending messages and media](https://irisxdr.github.io/auragram/start/sending.html), including [sending documents](https://irisxdr.github.io/auragram/api/send-document.html).
