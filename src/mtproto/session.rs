@@ -981,11 +981,25 @@ where
         Some(Err(SessionError::BadMsgNotification(code)))
             if carried && !(16..=17).contains(&code) =>
         {
+            // The container experiment is over for this session either way.
+            inner.ack_containers_off.store(true, Ordering::Relaxed);
+            // Resending is only safe when the server could not have applied
+            // the request: the 0x4x group is container decomposition, where
+            // an invalid container is discarded whole. Code 20 in particular
+            // means the server cannot say whether it was received, so a
+            // fresh-id retry could apply a non-idempotent query twice —
+            // surface it instead and let the caller decide.
+            if !(64..=79).contains(&code) {
+                tracing::warn!(
+                    code,
+                    "server rejected a request sent with acknowledgements; sending them separately from now on"
+                );
+                return Ok(outcome);
+            }
             tracing::warn!(
                 code,
-                "server rejected a request sent with acknowledgements; sending them separately from now on"
+                "server could not decompose a request sent with acknowledgements; sending them separately from now on"
             );
-            inner.ack_containers_off.store(true, Ordering::Relaxed);
             let (outcome, _) = send_frame_attempt(
                 inner,
                 &write_body,
@@ -1550,6 +1564,35 @@ mod tests {
         assert_eq!(queued_acks(&fixture), vec![4001]);
         complete(&fixture.inner, frame.msg_id, Ok(bytes::Bytes::new()));
         sent.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn uncertain_container_rejection_surfaces_without_resending() {
+        // bad_msg_notification 20: the server cannot say whether the message
+        // was received. Resending with a fresh id could apply a
+        // non-idempotent query twice, so the error must reach the caller
+        // and nothing may go back on the wire.
+        let mut fixture = loopback_fixture().await;
+        queue_acks(&fixture, &[6001]);
+        let sent = send_request(&fixture, REQUEST.len());
+        let frame = read_sent(&mut fixture).await;
+        assert_eq!(parse_session_incoming(&frame).unwrap().len(), 2);
+
+        let mut body = crate::mtproto::service::BAD_MSG_NOTIFICATION
+            .to_le_bytes()
+            .to_vec();
+        body.extend_from_slice(&frame.msg_id.to_le_bytes());
+        body.extend_from_slice(&frame.seq_no.to_le_bytes());
+        body.extend_from_slice(&20i32.to_le_bytes());
+        dispatch_plain(&fixture.inner, server_message(body)).await;
+
+        let outcome = sent.await.unwrap().unwrap().unwrap();
+        assert!(matches!(outcome, Err(SessionError::BadMsgNotification(20))));
+        // The session still stops building containers, and the acks of a
+        // frame the server threw away are owed again — but no retry frame
+        // was written: the read above was the only send.
+        assert!(fixture.inner.ack_containers_off.load(Ordering::Relaxed));
+        assert_eq!(queued_acks(&fixture), vec![6001]);
     }
 
     #[tokio::test]

@@ -998,23 +998,34 @@ impl Dispatcher {
     }
 
     async fn dispatch_checked(&self, update: types::Update) -> Result<(), ClientError> {
+        let update = Arc::new(update);
+        self.deliver_listeners(&update);
         self.dispatch_in_lane(update, None).await
+    }
+
+    /// Notify one-shot listeners about an update. This never runs behind a
+    /// per-chat wait: a handler waiting for its chat's next message depends
+    /// on that message reaching a listener even while earlier updates of the
+    /// same batch are still inside the dispatch window.
+    fn deliver_listeners(&self, update: &Arc<types::Update>) {
+        let context = UpdateContext {
+            client: self.client.clone(),
+            update: update.clone(),
+        };
+        self.listeners.deliver(&context.update, || context.clone());
     }
 
     async fn dispatch_in_lane(
         &self,
-        update: types::Update,
+        update: Arc<types::Update>,
         mut ticket: Option<LaneTicket>,
     ) -> Result<(), ClientError> {
         // One allocation for the update; every listener and handler below gets
         // a pointer to it instead of its own deep copy of the message.
         let context = UpdateContext {
             client: self.client.clone(),
-            update: Arc::new(update),
+            update,
         };
-        self.listeners.deliver(&context.update, || context.clone());
-        // Listeners above are served before the wait: a handler that is
-        // waiting for the next message of its own chat must be able to get it.
         if let Some(ticket) = ticket.as_mut() {
             ticket.wait_turn().await;
         }
@@ -1068,6 +1079,17 @@ impl Dispatcher {
         &self,
         updates: Vec<(types::Update, Option<LaneTicket>)>,
     ) -> Result<(), ClientError> {
+        let updates = updates
+            .into_iter()
+            .map(|(update, ticket)| (Arc::new(update), ticket))
+            .collect::<Vec<_>>();
+        // Listeners are served for the whole batch before any handler runs:
+        // they must not depend on the dispatch window below, where a chat's
+        // earliest handler can fill every slot while waiting for a message
+        // that sits later in this same batch.
+        for (update, _) in &updates {
+            self.deliver_listeners(update);
+        }
         // An update waiting for its chat's turn only ever waits on one reserved
         // earlier, and the earliest unfinished update of a batch is always
         // inside this window, so a full window cannot stall.
