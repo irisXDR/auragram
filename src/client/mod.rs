@@ -774,19 +774,23 @@ impl Client {
         Ok(())
     }
 
-    /// Record a verified access hash in the in-memory cache. This is the
-    /// single insertion path so every write honours the capacity bound.
-    /// Callers apply the same filtering as storage: a `min` object can carry
-    /// a context-bound hash and must never overwrite a verified one.
+    /// Record a verified access hash in the in-memory cache, applying the
+    /// same filtering as storage: a `min` object can carry a context-bound
+    /// hash and must never overwrite a verified one. The cache never evicts:
+    /// eviction can remove a fresh entry in the exact window a slow lookup
+    /// fills, which no insertion ordering can repair. At capacity new fills
+    /// are simply skipped — a lookup miss costs one redb read, so the cache
+    /// degrades instead of ever serving a stale hash.
     fn note_access_hash(&self, kind: PeerKind, id: i64, access_hash: i64) {
-        self.access_hashes.insert((kind as u8, id), access_hash);
-        // Eviction follows the write: clearing first would open a window in
-        // which a slower lookup holding an older value could reinsert it.
-        // Losing fresh entries to eviction is harmless — storage, which the
-        // refresh also wrote, stays authoritative.
-        if self.access_hashes.len() >= ACCESS_HASH_CACHE_CAP {
-            self.access_hashes.clear();
+        let key = (kind as u8, id);
+        // At capacity only new keys are skipped; a refresh of an entry
+        // already held must still overwrite it, or the fresher storage value
+        // would be masked by the cache it was meant to repair.
+        if self.access_hashes.len() >= ACCESS_HASH_CACHE_CAP && !self.access_hashes.contains_key(&key)
+        {
+            return;
         }
+        self.access_hashes.insert(key, access_hash);
     }
 
     /// Cache access hashes learned from dialogs, updates and message responses.
@@ -899,14 +903,15 @@ impl Client {
                     // Fill only while the entry is still vacant: a refresh
                     // that lands between this lookup's cache miss and its
                     // storage read must win over the older value read here.
-                    let filled = fill_access_hash_if_vacant(&self.access_hashes, key, access_hash);
-                    // Eviction follows the fill, never precedes it: clearing
-                    // first could wipe a concurrent refresh and let this
-                    // older value take its place.
-                    if self.access_hashes.len() >= ACCESS_HASH_CACHE_CAP {
-                        self.access_hashes.clear();
+                    // Correctness rests on there being no eviction at all —
+                    // a fresh entry, once written, is never removed, so the
+                    // vacancy check is the whole race. At capacity the fill
+                    // is skipped and the value is used uncached.
+                    if self.access_hashes.len() < ACCESS_HASH_CACHE_CAP {
+                        Some(fill_access_hash_if_vacant(&self.access_hashes, key, access_hash))
+                    } else {
+                        Some(access_hash)
                     }
-                    Some(filled)
                 }
                 Ok(None) => None,
                 Err(error) => {
@@ -1483,27 +1488,22 @@ mod tests {
     }
 
     #[test]
-    fn access_hash_eviction_cannot_resurrect_a_stale_value() {
-        // At capacity, a slow lookup carries an old storage value while a
-        // refresh lands. Whatever the interleaving, the refreshed value must
-        // survive: the fill is vacancy-only and eviction never precedes it.
+    fn access_hash_refresh_wins_over_a_slow_lookup_in_every_ordering() {
+        // The race this cache must never lose: a slow lookup carries an old
+        // storage value while a refresh writes the new one. With no eviction
+        // anywhere, both interleavings converge on the fresh value — either
+        // the refresh occupies the entry before the fill, or it overwrites
+        // the fill afterwards.
         let cache = dashmap::DashMap::new();
-        for id in 0..ACCESS_HASH_CACHE_CAP as i64 {
-            cache.insert((PeerKind::User as u8, id), 1);
-        }
         let key = (PeerKind::User as u8, 42);
-        // The refresh wins the entry first.
+        // Refresh first, fill second.
         cache.insert(key, 200);
-        // The slow lookup fills only if vacant: occupied, so no overwrite.
         assert_eq!(fill_access_hash_if_vacant(&cache, key, 100), 200);
-        if cache.len() >= ACCESS_HASH_CACHE_CAP {
-            cache.clear();
-        }
-        // Even if eviction wiped the refresh, a later lookup re-reads storage
-        // — which the refresh also wrote — so memory converges to 200 either
-        // way, never back to 100.
-        let refilled = fill_access_hash_if_vacant(&cache, key, 200);
-        assert_eq!(refilled, 200);
+        // Fill first, refresh second: plain insertion replaces.
+        let cache = dashmap::DashMap::new();
+        assert_eq!(fill_access_hash_if_vacant(&cache, key, 100), 100);
+        cache.insert(key, 200);
+        assert_eq!(*cache.get(&key).unwrap(), 200);
     }
 
     #[test]

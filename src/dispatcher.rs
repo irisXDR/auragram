@@ -614,8 +614,12 @@ pub enum UpdateOrdering {
     /// deletions; updates that do not name one chat stay concurrent.
     ///
     /// A slow handler holds back later updates of its own chat only. One-shot
-    /// listeners ([`Dispatcher::listen`], [`Dispatcher::wait_for`]) are not
-    /// held back, so a handler may wait for the next message of its chat.
+    /// listeners ([`Dispatcher::listen`], [`Dispatcher::wait_for`]) are served
+    /// for a whole batch before any of its handlers run, so they are never
+    /// starved by the ordering itself. Arming order still applies to the
+    /// update content: a listener only sees updates of batches delivered
+    /// after it was armed, so the reliable pattern is to arm before sending
+    /// whatever prompts the reply, not inside the handler that reacts to it.
     /// Updates passed to [`Dispatcher::dispatch`] by hand are not ordered.
     PerChat,
 }
@@ -928,6 +932,12 @@ impl Dispatcher {
     }
 
     /// Arm a one-shot listener immediately, for example before sending a prompt.
+    ///
+    /// Listeners are notified as update batches arrive, before any handler of
+    /// the batch runs. A listener therefore only observes updates of batches
+    /// delivered after this call: arming inside a handler cannot catch a
+    /// reply that already arrived in the same batch as the update the handler
+    /// is running for. Arm first, then trigger the action.
     /// Listeners observe matching updates without stopping other listeners or handlers.
     pub fn listen(&self, filter: UpdateFilter) -> UpdateListener {
         let id = self.next_handler_id.fetch_add(1, Ordering::Relaxed);

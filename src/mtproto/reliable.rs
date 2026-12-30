@@ -63,6 +63,12 @@ impl RetryAction {
 }
 
 fn retry_action(policy: RetryPolicy, error: &SessionError) -> RetryAction {
+    // bad_msg_notification 20: the server cannot say whether the query was
+    // received. The outcome is genuinely ambiguous — never retried, never a
+    // plain failure either.
+    if matches!(error, SessionError::BadMsgNotification(20)) {
+        return RetryAction::OutcomeUnknown;
+    }
     if matches!(error, SessionError::Timeout) {
         return match policy {
             RetryPolicy::RetrySafe => RetryAction::Wait,

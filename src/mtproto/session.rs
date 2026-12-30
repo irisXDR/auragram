@@ -984,12 +984,11 @@ where
             // The container experiment is over for this session either way.
             inner.ack_containers_off.store(true, Ordering::Relaxed);
             // Resending is only safe when the server could not have applied
-            // the request: the 0x4x group is container decomposition, where
-            // an invalid container is discarded whole. Code 20 in particular
-            // means the server cannot say whether it was received, so a
-            // fresh-id retry could apply a non-idempotent query twice —
-            // surface it instead and let the caller decide.
-            if !(64..=79).contains(&code) {
+            // the request: an invalid container is discarded whole. Code 20
+            // in particular means the server cannot say whether it was
+            // received, so a fresh-id retry could apply a non-idempotent
+            // query twice — surface it instead and let the caller decide.
+            if code != 64 {
                 tracing::warn!(
                     code,
                     "server rejected a request sent with acknowledgements; sending them separately from now on"
