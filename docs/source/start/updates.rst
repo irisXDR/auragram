@@ -74,9 +74,15 @@ were received, while different chats still run side by side. This applies to
 new and edited messages, service messages included, and to channel message
 deletions; updates that do not name a single chat are dispatched as before.
 The cost is that a slow handler delays later updates of its own chat, and with
-them the checkpoint of the envelopes they arrived in. One-shot listeners are
-not delayed, so a handler can still call ``wait_for_message`` for its own chat.
-Updates you pass to ``dispatch`` yourself are not ordered.
+them the checkpoint of the envelopes they arrived in. Updates you pass to
+``dispatch`` yourself are not ordered.
+
+One-shot listeners are served for a whole batch before any of its handlers
+run, so the ordering itself never starves them — but arming order still
+applies: a listener can only observe updates of batches delivered after it
+was armed. Arm the listener first and then send whatever prompts the reply;
+arming inside a handler cannot catch a reply that already arrived in the same
+batch as the update that handler is running for.
 
 Delivery remains at-least-once rather than exactly-once, and there is no total
 event order across channels or between channel and account updates. If Telegram
