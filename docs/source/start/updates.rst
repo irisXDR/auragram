@@ -34,6 +34,12 @@ Create a ``Dispatcher`` from your ``Arc<Client>``, register a handler with ``on`
    }).await;
    dispatcher.run().await?;
 
+``ctx.update`` is an ``Arc<types::Update>`` shared by every handler and
+listener that receives the update, so handing a context to many handlers does
+not copy the message. Read it through the ``Arc`` as usual; to match on the
+variants write ``match &*ctx.update { ... }``, and call ``(*ctx.update).clone()``
+if you need an owned update.
+
 Use ``on_in_group`` for PyroBlack-style ordered handling of each update.
 Lower group numbers run first; handlers in a group are considered in
 registration order. A matching handler returns ``HandlerPropagation::NextGroup``
@@ -51,6 +57,26 @@ auragram performs targeted channel-difference recovery rather than sweeping
 every tracked channel at startup. If channel difference retention has expired,
 the server snapshot may omit old events; auragram logs a warning, delivers the
 available snapshot, and advances only after checked handlers finish.
+
+By default two updates from the same chat can reach handlers out of order,
+because their handlers run at the same time. If your handlers depend on the
+order of messages in a chat, create the dispatcher with per-chat ordering:
+
+.. code-block:: rust
+
+   let dispatcher = auragram::Dispatcher::with_ordering(
+       client.clone(),
+       auragram::UpdateOrdering::PerChat,
+   );
+
+Handlers for one chat then run one update at a time, in the order the updates
+were received, while different chats still run side by side. This applies to
+new and edited messages, service messages included, and to channel message
+deletions; updates that do not name a single chat are dispatched as before.
+The cost is that a slow handler delays later updates of its own chat, and with
+them the checkpoint of the envelopes they arrived in. One-shot listeners are
+not delayed, so a handler can still call ``wait_for_message`` for its own chat.
+Updates you pass to ``dispatch`` yourself are not ordered.
 
 Delivery remains at-least-once rather than exactly-once, and there is no total
 event order across channels or between channel and account updates. If Telegram

@@ -21,7 +21,7 @@
 use crate::client::{Client, ClientError, expand_short_update};
 pub use crate::filters::UpdateFilter;
 pub use crate::handlers::{BoxedHandlerFuture, HandlerPropagation, UpdateContext, UpdateHandler};
-use crate::handlers::GroupedUpdateHandler;
+use crate::handlers::{GroupedUpdateHandler, update_chat_id};
 use crate::mtproto::SessionError;
 use crate::storage::StoredUpdateState;
 use crate::tl::generated::{functions, types};
@@ -29,7 +29,7 @@ use futures::{StreamExt, stream::FuturesOrdered};
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{RwLock, oneshot};
 use tokio::task::JoinSet;
@@ -591,10 +591,97 @@ fn queue_pending(
     next: EnvelopeCheckpoint,
 ) {
     let dispatcher = dispatcher.clone();
+    // Take the per-chat places now, in receive order. Envelopes in the queue
+    // are polled together, so places taken on first poll could swap.
+    let updates = dispatcher.reserve_lanes(updates);
     pending.push_back(Box::pin(async move {
-        dispatcher.dispatch_batch(updates).await?;
+        dispatcher.dispatch_reserved(updates).await?;
         Ok(next)
     }));
+}
+
+/// How the dispatcher runs handlers for updates that arrive close together.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum UpdateOrdering {
+    /// Handlers for different updates overlap freely, including updates from
+    /// the same chat. This is the fastest mode and the default.
+    #[default]
+    Concurrent,
+    /// Handlers for a chat's updates run one update at a time, in the order
+    /// the updates were received. Different chats still overlap. It covers new
+    /// and edited messages (service messages included) and channel message
+    /// deletions; updates that do not name one chat stay concurrent.
+    ///
+    /// A slow handler holds back later updates of its own chat only. One-shot
+    /// listeners ([`Dispatcher::listen`], [`Dispatcher::wait_for`]) are not
+    /// held back, so a handler may wait for the next message of its chat.
+    /// Updates passed to [`Dispatcher::dispatch`] by hand are not ordered.
+    PerChat,
+}
+
+/// Per-chat queues for [`UpdateOrdering::PerChat`]. Each chat keeps only the
+/// completion signal of its newest reservation; a new reservation takes that
+/// signal to wait on and leaves its own behind, which forms the queue without
+/// a task or a lock held across handlers.
+#[derive(Default)]
+struct ChatLanes {
+    tails: Mutex<HashMap<i64, (u64, oneshot::Receiver<()>)>>,
+    next_ticket: AtomicU64,
+}
+
+impl ChatLanes {
+    fn reserve(self: &Arc<Self>, chat_id: i64) -> LaneTicket {
+        let id = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        let (done, finished) = oneshot::channel();
+        let ahead = self
+            .tails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(chat_id, (id, finished))
+            .map(|(_, ahead)| ahead);
+        LaneTicket {
+            lanes: self.clone(),
+            chat_id,
+            id,
+            ahead,
+            _done: done,
+        }
+    }
+}
+
+/// One update's place in its chat's queue. Dropping it, finished or not, lets
+/// the next update of that chat run, so a cancelled batch never blocks a chat.
+struct LaneTicket {
+    lanes: Arc<ChatLanes>,
+    chat_id: i64,
+    id: u64,
+    ahead: Option<oneshot::Receiver<()>>,
+    _done: oneshot::Sender<()>,
+}
+
+impl LaneTicket {
+    async fn wait_turn(&mut self) {
+        if let Some(ahead) = self.ahead.as_mut() {
+            // An error means the update ahead was dropped; either way it is our turn.
+            let _ = ahead.await;
+            self.ahead = None;
+        }
+    }
+}
+
+impl Drop for LaneTicket {
+    fn drop(&mut self) {
+        let mut tails = self
+            .lanes
+            .tails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Nobody queued behind us: forget the chat so the map stays small.
+        if tails.get(&self.chat_id).is_some_and(|(id, _)| *id == self.id) {
+            tails.remove(&self.chat_id);
+        }
+    }
 }
 
 fn commit_envelope_completed(
@@ -762,16 +849,31 @@ pub struct Dispatcher {
     handlers: RwLock<Arc<HandlerRegistry>>,
     listeners: Arc<Listeners<UpdateContext>>,
     next_handler_id: AtomicUsize,
+    ordering: UpdateOrdering,
+    lanes: Arc<ChatLanes>,
 }
 
 impl Dispatcher {
     pub fn new(client: Arc<Client>) -> Arc<Self> {
+        Self::with_ordering(client, UpdateOrdering::default())
+    }
+
+    /// Create a dispatcher that orders handler runs as `ordering` describes.
+    /// [`Self::new`] uses [`UpdateOrdering::Concurrent`].
+    pub fn with_ordering(client: Arc<Client>, ordering: UpdateOrdering) -> Arc<Self> {
         Arc::new(Self {
             client,
             handlers: RwLock::new(Arc::default()),
             listeners: Arc::default(),
             next_handler_id: AtomicUsize::new(1),
+            ordering,
+            lanes: Arc::default(),
         })
+    }
+
+    /// The ordering this dispatcher was created with.
+    pub fn ordering(&self) -> UpdateOrdering {
+        self.ordering
     }
 
     /// Register a concurrent handler. These callbacks fan out independently
@@ -896,11 +998,26 @@ impl Dispatcher {
     }
 
     async fn dispatch_checked(&self, update: types::Update) -> Result<(), ClientError> {
+        self.dispatch_in_lane(update, None).await
+    }
+
+    async fn dispatch_in_lane(
+        &self,
+        update: types::Update,
+        mut ticket: Option<LaneTicket>,
+    ) -> Result<(), ClientError> {
+        // One allocation for the update; every listener and handler below gets
+        // a pointer to it instead of its own deep copy of the message.
         let context = UpdateContext {
             client: self.client.clone(),
-            update,
+            update: Arc::new(update),
         };
         self.listeners.deliver(&context.update, || context.clone());
+        // Listeners above are served before the wait: a handler that is
+        // waiting for the next message of its own chat must be able to get it.
+        if let Some(ticket) = ticket.as_mut() {
+            ticket.wait_turn().await;
+        }
         let handlers = Arc::clone(&*self.handlers.read().await);
         let mut futures = Vec::new();
         for (_, filter, handler) in &handlers.concurrent {
@@ -919,12 +1036,45 @@ impl Dispatcher {
                 .await;
             }));
         }
-        join_handler_futures(futures).await
+        let result = join_handler_futures(futures).await;
+        // Held until the handlers are done; this lets the chat's next update in.
+        drop(ticket);
+        result
+    }
+
+    /// Give each update its place in its chat's queue, in the order given.
+    /// With concurrent ordering no update gets a place.
+    fn reserve_lanes(&self, updates: Vec<types::Update>) -> Vec<(types::Update, Option<LaneTicket>)> {
+        updates
+            .into_iter()
+            .map(|update| {
+                let ticket = match self.ordering {
+                    UpdateOrdering::Concurrent => None,
+                    UpdateOrdering::PerChat => {
+                        update_chat_id(&update).map(|chat_id| self.lanes.reserve(chat_id))
+                    }
+                };
+                (update, ticket)
+            })
+            .collect()
     }
 
     async fn dispatch_batch(&self, updates: Vec<types::Update>) -> Result<(), ClientError> {
+        let updates = self.reserve_lanes(updates);
+        self.dispatch_reserved(updates).await
+    }
+
+    async fn dispatch_reserved(
+        &self,
+        updates: Vec<(types::Update, Option<LaneTicket>)>,
+    ) -> Result<(), ClientError> {
+        // An update waiting for its chat's turn only ever waits on one reserved
+        // earlier, and the earliest unfinished update of a batch is always
+        // inside this window, so a full window cannot stall.
         let mut batch = futures::stream::iter(
-            updates.into_iter().map(|update| self.dispatch_checked(update)),
+            updates
+                .into_iter()
+                .map(|(update, ticket)| self.dispatch_in_lane(update, ticket)),
         )
         .buffer_unordered(64);
         while let Some(result) = batch.next().await {
@@ -2399,5 +2549,88 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn chat_id_is_taken_from_messages_and_channel_deletions_only() {
+        assert_eq!(update_chat_id(&private_update(false)), Some(CORRESPONDENT));
+        let deleted = types::Update::UpdateDeleteChannelMessages(types::ctor::UpdateDeleteChannelMessages {
+            channel_id: 55,
+            messages: vec![1],
+            pts: 2,
+            pts_count: 1,
+        });
+        assert_eq!(update_chat_id(&deleted), Some(crate::model::signed_channel_id(55)));
+        // Account-wide deletions do not say which chat they belong to.
+        let anywhere = types::Update::UpdateDeleteMessages(types::ctor::UpdateDeleteMessages {
+            messages: vec![1],
+            pts: 2,
+            pts_count: 1,
+        });
+        assert_eq!(update_chat_id(&anywhere), None);
+    }
 
+    #[tokio::test]
+    async fn chat_lanes_keep_one_chat_in_order_while_other_chats_overlap() {
+        let lanes = Arc::new(ChatLanes::default());
+        // Reserved in receive order: chat 1 gets a, b and c; chat 2 gets one update between them.
+        let tickets = vec![
+            ("a", lanes.reserve(1)),
+            ("b", lanes.reserve(1)),
+            ("other", lanes.reserve(2)),
+            ("c", lanes.reserve(1)),
+        ];
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (release_a, a_may_finish) = oneshot::channel::<()>();
+        let mut a_may_finish = Some(a_may_finish);
+        let mut running = futures::stream::FuturesUnordered::new();
+        // Pushed newest first, so poll order is the reverse of reservation order.
+        for (name, mut ticket) in tickets.into_iter().rev() {
+            let log = log.clone();
+            let gate = if name == "a" { a_may_finish.take() } else { None };
+            running.push(async move {
+                ticket.wait_turn().await;
+                log.lock().unwrap().push(format!("{name} start"));
+                if let Some(gate) = gate {
+                    gate.await.expect("release a");
+                }
+                tokio::task::yield_now().await;
+                log.lock().unwrap().push(format!("{name} end"));
+                drop(ticket);
+            });
+        }
+        // While a's handler is still running, the other chat finishes and b has not started.
+        for _ in 0..16 {
+            let _ = futures::poll!(running.next());
+            tokio::task::yield_now().await;
+        }
+        {
+            let log = log.lock().unwrap();
+            assert!(log.contains(&"a start".to_owned()) && log.contains(&"other end".to_owned()), "{log:?}");
+            assert!(!log.iter().any(|line| line.starts_with('b') || line.starts_with('c')), "{log:?}");
+        }
+        release_a.send(()).expect("a is waiting");
+        while running.next().await.is_some() {}
+        let chat_one: Vec<_> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| !line.starts_with("other"))
+            .cloned()
+            .collect();
+        assert_eq!(chat_one, ["a start", "a end", "b start", "b end", "c start", "c end"]);
+        assert!(lanes.tails.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_lane_ticket_lets_the_next_update_run() {
+        let lanes = Arc::new(ChatLanes::default());
+        let first = lanes.reserve(7);
+        let mut second = lanes.reserve(7);
+        assert!(futures::poll!(std::pin::pin!(second.wait_turn())).is_pending());
+        // The update ahead is cancelled before its handlers ever ran.
+        drop(first);
+        second.wait_turn().await;
+        assert_eq!(lanes.tails.lock().unwrap().len(), 1);
+        drop(second);
+        assert!(lanes.tails.lock().unwrap().is_empty());
+    }
 }

@@ -49,7 +49,10 @@ pub(crate) type GroupedUpdateHandler =
 #[derive(Clone)]
 pub struct UpdateContext {
     pub client: Arc<Client>,
-    pub update: types::Update,
+    /// The update, shared by every handler and listener that receives it.
+    /// Cloning a context copies this pointer, not the update. It dereferences
+    /// to [`types::Update`]; write `&*ctx.update` to match on the variants.
+    pub update: Arc<types::Update>,
 }
 
 pub(crate) fn update_message(update: &types::Update) -> Option<&types::ctor::Message> {
@@ -67,6 +70,31 @@ pub(crate) fn update_message(update: &types::Update) -> Option<&types::ctor::Mes
         types::Message::Message(message) => Some(message),
         _ => None,
     }
+}
+
+/// The signed chat id an update belongs to, for the updates that are ordered
+/// per chat: new and edited messages of every kind, and channel deletions.
+/// Other updates do not name one chat and return `None`.
+pub(crate) fn update_chat_id(update: &types::Update) -> Option<i64> {
+    let message = match update {
+        types::Update::UpdateNewMessage(update) => &update.message,
+        types::Update::UpdateNewChannelMessage(update) => &update.message,
+        types::Update::UpdateEditMessage(update) => &update.message,
+        types::Update::UpdateEditChannelMessage(update) => &update.message,
+        types::Update::UpdateNewScheduledMessage(update) => &update.message,
+        types::Update::UpdateBotNewBusinessMessage(update) => &update.message,
+        types::Update::UpdateBotEditBusinessMessage(update) => &update.message,
+        types::Update::UpdateDeleteChannelMessages(update) => {
+            return Some(crate::model::signed_channel_id(update.channel_id));
+        }
+        _ => return None,
+    };
+    let peer = match message.as_ref() {
+        types::Message::Message(message) => Some(message.peer_id.as_ref()),
+        types::Message::MessageService(message) => Some(message.peer_id.as_ref()),
+        types::Message::MessageEmpty(message) => message.peer_id.as_deref(),
+    };
+    peer.map(crate::model::peer_numeric_id)
 }
 
 impl UpdateContext {

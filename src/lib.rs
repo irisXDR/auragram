@@ -42,7 +42,8 @@ pub use client::{
     Client, ClientError, ClientParams, PhoneLogin, QrLogin, QrLoginPoll, QrLoginStart,
 };
 pub use dispatcher::{
-    Dispatcher, HandlerPropagation, UpdateContext, UpdateFilter, UpdateListener, WaitForError,
+    Dispatcher, HandlerPropagation, UpdateContext, UpdateFilter, UpdateListener, UpdateOrdering,
+    WaitForError,
 };
 pub use methods::messages::{ChatHistory, history};
 pub use methods::{
