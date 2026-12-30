@@ -22,38 +22,84 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep};
 
-const BOT_UPLOAD_BYTES_PER_SECOND: f64 = 20.0 * 1024.0 * 1024.0;
+/// Bot uploads are clamped server-side per account, but the clamp is a grant
+/// rate, not a wall: it drifts with quota state, and burst quota re-opens
+/// far above the sustained floor. A fixed pace either leaves re-granted
+/// quota unused or sits above a degraded clamp and eats pipeline-wide flood
+/// stalls. So the pace adapts the way congestion control does: probe upward
+/// slowly while the server tolerates the rate, cut sharply on the first
+/// flood wait, never below the floor everyone converges to.
+const START_BYTES_PER_SECOND: f64 = 18.0 * 1024.0 * 1024.0;
+const FLOOR_BYTES_PER_SECOND: f64 = 15.0 * 1024.0 * 1024.0;
+const CEILING_BYTES_PER_SECOND: f64 = 96.0 * 1024.0 * 1024.0;
+const PROBE_STEP_BYTES_PER_SECOND: f64 = 1024.0 * 1024.0;
+const PROBE_INTERVAL: Duration = Duration::from_secs(3);
+const BACKOFF_FACTOR: f64 = 0.8;
 
-#[derive(Default)]
 pub(crate) struct UploadPacer {
-    next: Mutex<Option<(Instant, Duration)>>,
+    state: Mutex<PacerState>,
+}
+
+struct PacerState {
+    next: Option<(Instant, Duration)>,
+    rate: f64,
+    last_probe: Instant,
+}
+
+impl Default for UploadPacer {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(PacerState {
+                next: None,
+                rate: START_BYTES_PER_SECOND,
+                last_probe: Instant::now(),
+            }),
+        }
+    }
 }
 
 impl UploadPacer {
     pub(crate) async fn acquire(&self, payload_len: usize) {
-        let interval = Duration::from_secs_f64(payload_len as f64 / BOT_UPLOAD_BYTES_PER_SECOND);
         loop {
             let remaining = {
-                let mut next = self.next.lock().await;
+                let mut state = self.state.lock().await;
                 let now = Instant::now();
-                let remaining = remaining_delay(*next, now);
+                // AIMD probe: one small additive step per interval while the
+                // server tolerates the current rate. Probing only happens
+                // here, while a transfer is actively flowing.
+                if now.duration_since(state.last_probe) >= PROBE_INTERVAL {
+                    state.rate = (state.rate + PROBE_STEP_BYTES_PER_SECOND)
+                        .min(CEILING_BYTES_PER_SECOND);
+                    state.last_probe = now;
+                }
+                let interval =
+                    Duration::from_secs_f64(payload_len as f64 / state.rate);
+                let remaining = remaining_delay(state.next, now);
                 if remaining.is_zero() {
-                    *next = Some((now, interval));
+                    state.next = Some((now, interval));
                     return;
                 }
                 remaining
             };
-            // Re-check the shared deadline after waking in case another part got a flood wait.
+            // Re-check the shared deadline after waking in case another part
+            // shifted it.
             sleep(remaining.min(Duration::from_secs(60))).await;
         }
     }
 
-    pub(crate) async fn back_off(&self, delay: Duration) {
-        let mut next = self.next.lock().await;
-        let now = Instant::now();
-        if delay > remaining_delay(*next, now) {
-            *next = Some((now, delay));
-        }
+    /// A part was flood-waited: the server is granting less than the current
+    /// rate. Cut multiplicatively and hold off probing for a while. The
+    /// worker that was hit absorbs its own wait; the rest of the pipeline
+    /// keeps flowing at the reduced rate instead of stalling whole.
+    pub(crate) async fn on_flood(&self) {
+        let mut state = self.state.lock().await;
+        state.rate = (state.rate * BACKOFF_FACTOR).max(FLOOR_BYTES_PER_SECOND);
+        state.last_probe = Instant::now();
+    }
+
+    #[cfg(test)]
+    async fn rate(&self) -> f64 {
+        self.state.lock().await.rate
     }
 }
 
@@ -93,20 +139,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn queued_part_rechecks_the_longest_shared_flood_wait() {
+    async fn flood_waits_cut_the_rate_and_probing_recovers_it() {
         let pacer = UploadPacer::default();
-        pacer.acquire(512 * 1024).await;
-        let mut queued = std::pin::pin!(pacer.acquire(512 * 1024));
-        assert!(futures::poll!(&mut queued).is_pending());
-        let started = Instant::now();
-        pacer.back_off(Duration::from_secs(90)).await;
-        pacer.back_off(Duration::from_secs(1)).await;
-        tokio::time::advance(Duration::from_secs(89)).await;
-        assert!(futures::poll!(&mut queued).is_pending());
-        queued.await;
-        assert!(
-            (Duration::from_secs(90)..=Duration::from_millis(90_002))
-                .contains(&(Instant::now() - started))
-        );
+        assert!((pacer.rate().await - START_BYTES_PER_SECOND).abs() < 1.0);
+        pacer.on_flood().await;
+        let cut = pacer.rate().await;
+        assert!((cut - START_BYTES_PER_SECOND * BACKOFF_FACTOR).abs() < 1.0);
+        // Repeated floods never drop below the floor everyone converges to.
+        for _ in 0..20 {
+            pacer.on_flood().await;
+        }
+        assert!((pacer.rate().await - FLOOR_BYTES_PER_SECOND).abs() < 1.0);
+        // Probing is time-gated: it steps up once per interval, capped at the
+        // burst ceiling.
+        for _ in 0..200 {
+            tokio::time::advance(PROBE_INTERVAL + Duration::from_millis(1)).await;
+            pacer.acquire(1).await;
+        }
+        assert!((pacer.rate().await - CEILING_BYTES_PER_SECOND).abs() < 1.0);
     }
 }

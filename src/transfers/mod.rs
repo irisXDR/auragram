@@ -577,14 +577,19 @@ where
             }
             Err(err) => {
                 if let Some(wait) = flood_wait_seconds(&err) {
-                    if let Some(pacer) = pacer {
-                        pacer.back_off(Duration::from_secs(wait.max(1))).await;
-                    }
                     flood_retries += 1;
                     if flood_retries > 16 {
                         return Err(err.into());
                     }
-                    if pacer.is_none() {
+                    if let Some(pacer) = pacer {
+                        // The pacer cuts its rate for everyone; the hit
+                        // worker absorbs its own wait. Parallel lanes keep
+                        // flowing at the reduced rate instead of the whole
+                        // pipeline stalling behind one shared deadline —
+                        // which is how unpaced clients degrade gracefully.
+                        pacer.on_flood().await;
+                        tokio::time::sleep(Duration::from_secs(wait.min(60).max(1))).await;
+                    } else {
                         client.note_flood_wait("upload.saveFilePart", wait.max(1));
                         tokio::time::sleep(Duration::from_secs(wait.min(60).max(1))).await;
                     }
