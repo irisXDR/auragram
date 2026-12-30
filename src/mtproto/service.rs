@@ -141,6 +141,51 @@ pub fn parse_future_salts_object(object: &[u8]) -> Result<Vec<FutureSalt>, Servi
     Ok(salts)
 }
 
+const VECTOR: u32 = 0x1cb5c415;
+
+/// Bytes a container with one `msgs_ack` adds around a request, not counting
+/// the eight bytes of each acknowledged id.
+pub(crate) const ACK_CONTAINER_OVERHEAD: usize = 8 + 16 + 12 + 16;
+
+/// Write a `msg_container` holding two messages: a `msgs_ack` for `acked`
+/// and then the request produced by `write_body`.
+///
+/// The caller allocates the ids so that `ack_msg_id` is lower than `msg_id`,
+/// and both are lower than the id of the frame the container travels in.
+pub(crate) fn write_container_with_acks<F>(
+    out: &mut Vec<u8>,
+    ack_msg_id: i64,
+    ack_seq_no: i32,
+    acked: &[i64],
+    msg_id: i64,
+    seq_no: i32,
+    write_body: F,
+) where
+    F: FnOnce(&mut Vec<u8>),
+{
+    out.extend_from_slice(&MSG_CONTAINER.to_le_bytes());
+    out.extend_from_slice(&2i32.to_le_bytes());
+
+    out.extend_from_slice(&ack_msg_id.to_le_bytes());
+    out.extend_from_slice(&ack_seq_no.to_le_bytes());
+    out.extend_from_slice(&((12 + 8 * acked.len()) as i32).to_le_bytes());
+    out.extend_from_slice(&MSGS_ACK.to_le_bytes());
+    out.extend_from_slice(&VECTOR.to_le_bytes());
+    out.extend_from_slice(&(acked.len() as i32).to_le_bytes());
+    for id in acked {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+
+    out.extend_from_slice(&msg_id.to_le_bytes());
+    out.extend_from_slice(&seq_no.to_le_bytes());
+    let len_at = out.len();
+    out.extend_from_slice(&0i32.to_le_bytes());
+    let body_at = out.len();
+    write_body(out);
+    let body_len = (out.len() - body_at) as i32;
+    out[len_at..len_at + 4].copy_from_slice(&body_len.to_le_bytes());
+}
+
 pub fn parse_incoming(message: &PlainMessage) -> Result<Vec<IncomingMessage>, ServiceParseError> {
     parse_object(message.msg_id, message.seq_no, &message.body, true)
 }

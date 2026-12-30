@@ -23,8 +23,8 @@ use super::crypto::random_bytes;
 use super::msg_id::{msg_id_replayed, next_msg_id, sync_msg_id};
 use super::mtproto2::{MtprotoError, frame_plaintext, seal_frame, unpack};
 use super::service::{
-    FutureSalt, ServiceBody, ServiceParseError, parse_future_salts_object, parse_rpc_error,
-    parse_session_incoming,
+    ACK_CONTAINER_OVERHEAD, FutureSalt, ServiceBody, ServiceParseError, parse_future_salts_object,
+    parse_rpc_error, parse_session_incoming, write_container_with_acks,
 };
 use super::transport::{
     ProxyConfig, TcpTransport, TcpTransportWriter, TransportError, TransportMode,
@@ -130,8 +130,15 @@ struct SessionInner {
     active_sends: AtomicUsize,
     write_pipe: Mutex<WritePipe>,
     pending: DashMap<i64, oneshot::Sender<PendingResult>>,
+    /// Frames sent as a container, keyed by the container's own message id
+    /// and pointing at the request inside. The server names the container
+    /// when it rejects one, so this is how that reaches the waiting request.
+    containers: DashMap<i64, i64>,
+    /// Set when the server rejected a container on this session. From then
+    /// on acknowledgements only travel in their own frames, as before.
+    ack_containers_off: AtomicBool,
     updates: StdMutex<Option<broadcast::Sender<Vec<u8>>>>,
-    pending_acks: Mutex<Vec<i64>>,
+    pending_acks: StdMutex<Vec<i64>>,
     future_salts: StdMutex<Vec<FutureSalt>>,
     salt_valid_until: AtomicI64,
     future_salts_requested_at: AtomicI64,
@@ -142,6 +149,7 @@ struct SessionInner {
 struct OutgoingRequest<'a> {
     inner: &'a SessionInner,
     pending: Option<i64>,
+    container: Option<i64>,
     writing: bool,
 }
 
@@ -150,9 +158,53 @@ impl Drop for OutgoingRequest<'_> {
         if let Some(id) = self.pending {
             self.inner.pending.remove(&id);
         }
+        if let Some(id) = self.container {
+            self.inner.containers.remove(&id);
+        }
         if self.writing {
             mark_closed(self.inner, SessionError::ConnectionLost);
         }
+    }
+}
+
+/// Acknowledgements taken out of the queue to travel in the same frame as a
+/// request. They go back into the queue when this is dropped, unless the
+/// frame was written and the server did not reject it. That covers a failed
+/// seal, a cancelled send and a rejected container with one rule.
+struct CarriedAcks<'a> {
+    inner: &'a SessionInner,
+    msg_ids: Vec<i64>,
+    ack_msg_id: i64,
+    ack_seq_no: i32,
+    delivered: bool,
+}
+
+impl Drop for CarriedAcks<'_> {
+    fn drop(&mut self) {
+        if self.delivered || self.msg_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut pending) = self.inner.pending_acks.lock() {
+            pending.append(&mut self.msg_ids);
+        }
+    }
+}
+
+/// Requests with a body hint above this are sent on their own, so the frame
+/// of an upload part is built exactly as it was before.
+const ACK_CONTAINER_MAX_BODY_HINT: usize = 64 * 1024;
+
+/// `msgs_ack` may list at most this many ids.
+const MAX_ACKS_PER_MESSAGE: usize = 8192;
+
+fn take_acks_to_carry(inner: &SessionInner) -> Vec<i64> {
+    let Ok(mut pending) = inner.pending_acks.lock() else {
+        return Vec::new();
+    };
+    if pending.len() <= MAX_ACKS_PER_MESSAGE {
+        std::mem::take(&mut *pending)
+    } else {
+        pending.drain(..MAX_ACKS_PER_MESSAGE).collect()
     }
 }
 
@@ -244,8 +296,10 @@ impl Session {
                 intermediate,
             }),
             pending: DashMap::new(),
+            containers: DashMap::new(),
+            ack_containers_off: AtomicBool::new(false),
             updates: StdMutex::new(Some(updates)),
-            pending_acks: Mutex::new(Vec::new()),
+            pending_acks: StdMutex::new(Vec::new()),
             future_salts: StdMutex::new(Vec::new()),
             salt_valid_until: AtomicI64::new(0),
             future_salts_requested_at: AtomicI64::new(0),
@@ -639,7 +693,9 @@ fn current_salt(inner: &SessionInner) -> i64 {
 
 async fn flush_acks(inner: &Arc<SessionInner>) {
     let msg_ids = {
-        let mut pending = inner.pending_acks.lock().await;
+        let Ok(mut pending) = inner.pending_acks.lock() else {
+            return;
+        };
         if pending.is_empty() {
             return;
         }
@@ -691,7 +747,7 @@ async fn dispatch_plain(inner: &Arc<SessionInner>, plain: super::mtproto2::Plain
                 }
                 complete(
                     inner,
-                    bad_msg_id,
+                    rejected_request(inner, bad_msg_id),
                     Err(SessionError::BadMsgNotification(error_code)),
                 );
             }
@@ -704,7 +760,11 @@ async fn dispatch_plain(inner: &Arc<SessionInner>, plain: super::mtproto2::Plain
                 inner
                     .salt_valid_until
                     .store(unix_time() + 1800, Ordering::Relaxed);
-                complete(inner, bad_msg_id, Err(SessionError::BadServerSalt));
+                complete(
+                    inner,
+                    rejected_request(inner, bad_msg_id),
+                    Err(SessionError::BadServerSalt),
+                );
             }
             ServiceBody::NewSessionCreated { server_salt } => {
                 inner.salt.store(server_salt, Ordering::Relaxed);
@@ -726,10 +786,12 @@ async fn dispatch_plain(inner: &Arc<SessionInner>, plain: super::mtproto2::Plain
         }
     }
     if !acks.is_empty() {
-        let flush = {
-            let mut pending = inner.pending_acks.lock().await;
-            pending.extend(acks);
-            pending.len() >= 10
+        let flush = match inner.pending_acks.lock() {
+            Ok(mut pending) => {
+                pending.extend(acks);
+                pending.len() >= 10
+            }
+            Err(_) => false,
         };
         if flush {
             // The flush walks the whole ordered write pipeline; awaiting it
@@ -756,6 +818,17 @@ fn mark_closed(inner: &SessionInner, err: SessionError) {
         *updates = None;
     }
     fail_all(inner, err);
+}
+
+/// The request a rejection is about. A rejected container is named by its
+/// own message id, which no caller waits on, so it is mapped to the request
+/// it carried. Any other id is returned unchanged.
+fn rejected_request(inner: &SessionInner, bad_msg_id: i64) -> i64 {
+    inner
+        .containers
+        .get(&bad_msg_id)
+        .map(|request| *request)
+        .unwrap_or(bad_msg_id)
 }
 
 fn complete(inner: &SessionInner, msg_id: i64, outcome: PendingResult) {
@@ -870,7 +943,15 @@ impl Drop for SendCountGuard<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Send one frame and, when asked, wait for its response.
+///
+/// Acknowledgements that are waiting to go out ride along with a request in
+/// the same frame instead of costing a frame of their own later. Nothing is
+/// held back to make that happen: a request is sent the moment it is made,
+/// with whatever acknowledgements exist at that instant, and with none it is
+/// sent exactly as before. If the server ever rejects such a frame for a
+/// reason other than the clock or the salt, the session stops building them
+/// and the request is sent again on its own.
 async fn send_frame_request<F>(
     inner: &Arc<SessionInner>,
     write_body: F,
@@ -879,6 +960,60 @@ async fn send_frame_request<F>(
     wait_response: bool,
     timeout: Duration,
 ) -> Result<Option<PendingResult>, SessionError>
+where
+    F: Fn(&mut Vec<u8>),
+{
+    let carry_acks = content_related
+        && wait_response
+        && body_len_hint <= ACK_CONTAINER_MAX_BODY_HINT
+        && !inner.ack_containers_off.load(Ordering::Relaxed);
+    let (outcome, carried) = send_frame_attempt(
+        inner,
+        &write_body,
+        body_len_hint,
+        content_related,
+        wait_response,
+        carry_acks,
+        timeout,
+    )
+    .await?;
+    match outcome {
+        Some(Err(SessionError::BadMsgNotification(code)))
+            if carried && !(16..=17).contains(&code) =>
+        {
+            tracing::warn!(
+                code,
+                "server rejected a request sent with acknowledgements; sending them separately from now on"
+            );
+            inner.ack_containers_off.store(true, Ordering::Relaxed);
+            let (outcome, _) = send_frame_attempt(
+                inner,
+                &write_body,
+                body_len_hint,
+                content_related,
+                wait_response,
+                false,
+                timeout,
+            )
+            .await?;
+            Ok(outcome)
+        }
+        outcome => Ok(outcome),
+    }
+}
+
+/// One attempt at sending a frame. The flag in the result says whether the
+/// frame carried acknowledgements.
+#[allow(clippy::too_many_arguments)]
+async fn send_frame_attempt<F>(
+    inner: &Arc<SessionInner>,
+    write_body: F,
+    body_len_hint: usize,
+    content_related: bool,
+    wait_response: bool,
+    carry_acks: bool,
+    timeout: Duration,
+) -> Result<(Option<PendingResult>, bool), SessionError>
 where
     F: FnOnce(&mut Vec<u8>),
 {
@@ -899,25 +1034,78 @@ where
     let session_id = inner.session_id;
     let auth_key = inner.auth_key;
     let auth_key_id = inner.auth_key_id;
-    let (msg_id, seq_no, solo) = {
+    // `msg_id` is the id of the frame and the key of its write slot.
+    // `request_id` is the id a response will name; the two differ only when
+    // the request travels inside a container.
+    let (msg_id, seq_no, request_id, request_seq_no, mut carried, solo) = {
         let mut pipe = inner.write_pipe.lock().await;
         if inner.closed.load(Ordering::Relaxed) {
             return Err(SessionError::Closed);
         }
+        let acks = if carry_acks {
+            take_acks_to_carry(inner)
+        } else {
+            Vec::new()
+        };
         // Both counters are taken under the lock so their wire order can
         // never invert between lanes, whatever the scheduler does.
-        let msg_id = next_msg_id();
-        let seq_no = next_seq_no(inner, content_related);
+        let (msg_id, seq_no, request_id, request_seq_no, carried) = if acks.is_empty() {
+            let msg_id = next_msg_id();
+            let seq_no = next_seq_no(inner, content_related);
+            (msg_id, seq_no, msg_id, seq_no, None)
+        } else {
+            // A container must have a higher id than everything inside it,
+            // so the three ids are taken in the order the server expects:
+            // the acknowledgement, the request, then the container. They are
+            // consecutive allocations under the lock, so no other lane can
+            // slot a frame between them and the container's id orders this
+            // frame against its neighbours just as a plain id would.
+            let ack_msg_id = next_msg_id();
+            let ack_seq_no = next_seq_no(inner, false);
+            let request_id = next_msg_id();
+            let request_seq_no = next_seq_no(inner, content_related);
+            let msg_id = next_msg_id();
+            let seq_no = next_seq_no(inner, false);
+            let carried = CarriedAcks {
+                inner: inner.as_ref(),
+                msg_ids: acks,
+                ack_msg_id,
+                ack_seq_no,
+                delivered: false,
+            };
+            (msg_id, seq_no, request_id, request_seq_no, Some(carried))
+        };
         pipe.slots.insert(msg_id, WriteSlot::Pending);
         // Parallel sealing only pays when other lanes exist to overlap with;
         // a solo lane would pay the blocking pool round trip for nothing.
         // Slot occupancy cannot measure that (lanes mid-seal have already
         // registered and would look absent), so use the live send counter.
         let solo = inner.active_sends.load(Ordering::Relaxed) <= 1;
-        (msg_id, seq_no, solo)
+        (msg_id, seq_no, request_id, request_seq_no, carried, solo)
     };
+    let with_acks = carried.is_some();
 
-    let frame = frame_plaintext(msg_id, seq_no, salt, &session_id, body_len_hint, write_body);
+    let frame = match &carried {
+        None => frame_plaintext(msg_id, seq_no, salt, &session_id, body_len_hint, write_body),
+        Some(acks) => frame_plaintext(
+            msg_id,
+            seq_no,
+            salt,
+            &session_id,
+            body_len_hint + ACK_CONTAINER_OVERHEAD + 8 * acks.msg_ids.len(),
+            |out| {
+                write_container_with_acks(
+                    out,
+                    acks.ack_msg_id,
+                    acks.ack_seq_no,
+                    &acks.msg_ids,
+                    request_id,
+                    request_seq_no,
+                    write_body,
+                )
+            },
+        ),
+    };
     let sealed = if frame.len() > 32 * 1024 && !solo {
         let job = tokio::task::spawn_blocking(move || seal_frame(frame, &auth_key, &auth_key_id));
         match job.await {
@@ -944,6 +1132,7 @@ where
     let mut request = OutgoingRequest {
         inner,
         pending: None,
+        container: None,
         writing: false,
     };
     if inner.closed.load(Ordering::Relaxed) {
@@ -952,8 +1141,12 @@ where
     }
     let receiver = if wait_response {
         let (sender, receiver) = oneshot::channel();
-        inner.pending.insert(msg_id, sender);
-        request.pending = Some(msg_id);
+        inner.pending.insert(request_id, sender);
+        request.pending = Some(request_id);
+        if with_acks {
+            inner.containers.insert(msg_id, request_id);
+            request.container = Some(msg_id);
+        }
         Some(receiver)
     } else {
         None
@@ -968,12 +1161,27 @@ where
     };
     request.writing = false;
     write_result?;
+    // The frame is on the wire. From here the acknowledgements only go back
+    // into the queue if the server says it threw the frame away.
+    if let Some(acks) = carried.as_mut() {
+        acks.delivered = true;
+    }
 
     let Some(receiver) = receiver else {
-        return Ok(None);
+        return Ok((None, with_acks));
     };
     match tokio::time::timeout(timeout, receiver).await {
-        Ok(Ok(outcome)) => Ok(Some(outcome)),
+        Ok(Ok(outcome)) => {
+            if matches!(
+                outcome,
+                Err(SessionError::BadServerSalt | SessionError::BadMsgNotification(_))
+            ) {
+                if let Some(acks) = carried.as_mut() {
+                    acks.delivered = false;
+                }
+            }
+            Ok((Some(outcome), with_acks))
+        }
         Ok(Err(_)) => Err(SessionError::ConnectionLost),
         Err(_) => Err(SessionError::Timeout),
     }
@@ -1007,7 +1215,8 @@ mod tests {
     struct LoopbackFixture {
         inner: Arc<SessionInner>,
         _reader: TcpTransportReader,
-        _socket: TcpStream,
+        socket: TcpStream,
+        marker_read: bool,
     }
 
     async fn loopback_fixture() -> LoopbackFixture {
@@ -1039,8 +1248,10 @@ mod tests {
                 intermediate: false,
             }),
             pending: DashMap::new(),
+            containers: DashMap::new(),
+            ack_containers_off: AtomicBool::new(false),
             updates: StdMutex::new(Some(updates)),
-            pending_acks: Mutex::new(Vec::new()),
+            pending_acks: StdMutex::new(Vec::new()),
             future_salts: StdMutex::new(Vec::new()),
             salt_valid_until: AtomicI64::new(0),
             future_salts_requested_at: AtomicI64::new(0),
@@ -1050,7 +1261,8 @@ mod tests {
         LoopbackFixture {
             inner,
             _reader: reader,
-            _socket: socket,
+            socket,
+            marker_read: false,
         }
     }
 
@@ -1094,6 +1306,7 @@ mod tests {
         let request = OutgoingRequest {
             inner: fixture.inner.as_ref(),
             pending: Some(41),
+            container: None,
             writing: true,
         };
         drop(request);
@@ -1106,10 +1319,260 @@ mod tests {
         let request = OutgoingRequest {
             inner: fixture.inner.as_ref(),
             pending: Some(42),
+            container: None,
             writing: false,
         };
         drop(request);
         assert!(fixture.inner.pending.is_empty());
         assert!(!fixture.inner.closed.load(Ordering::Relaxed));
+    }
+
+    use crate::mtproto::mtproto2::PlainMessage;
+
+    // ping#7abe77ec ping_id:long
+    const REQUEST: [u8; 12] = [0xec, 0x77, 0xbe, 0x7a, 5, 0, 0, 0, 0, 0, 0, 0];
+
+    /// Read the next frame the session wrote and decrypt it the way the
+    /// server would.
+    async fn read_sent(fixture: &mut LoopbackFixture) -> PlainMessage {
+        use tokio::io::AsyncReadExt as _;
+        let socket = &mut fixture.socket;
+        if !fixture.marker_read {
+            let mut marker = [0u8; 1];
+            socket.read_exact(&mut marker).await.expect("transport marker");
+            assert_eq!(marker[0], 0xef);
+            fixture.marker_read = true;
+        }
+        let mut first = [0u8; 1];
+        socket.read_exact(&mut first).await.expect("frame length");
+        let words = if first[0] < 0x7f {
+            first[0] as usize
+        } else {
+            let mut rest = [0u8; 3];
+            socket.read_exact(&mut rest).await.expect("long frame length");
+            u32::from_le_bytes([rest[0], rest[1], rest[2], 0]) as usize
+        };
+        let mut packet = vec![0u8; words * 4];
+        socket.read_exact(&mut packet).await.expect("frame");
+        assert_eq!(packet[..8], fixture.inner.auth_key_id);
+        let msg_key: [u8; 16] = packet[8..24].try_into().unwrap();
+        let (key, iv) = crate::mtproto::mtproto2::kdf(&fixture.inner.auth_key, &msg_key, true);
+        crate::mtproto::crypto::ige256_decrypt_inplace(&mut packet[24..], &key, &iv)
+            .expect("decrypt frame");
+        let plain = &packet[24..];
+        assert_eq!(plain[8..16], fixture.inner.session_id);
+        let msg_id = i64::from_le_bytes(plain[16..24].try_into().unwrap());
+        let seq_no = i32::from_le_bytes(plain[24..28].try_into().unwrap());
+        let len = i32::from_le_bytes(plain[28..32].try_into().unwrap()) as usize;
+        PlainMessage {
+            msg_id,
+            seq_no,
+            body: bytes::Bytes::copy_from_slice(&plain[32..32 + len]),
+        }
+    }
+
+    type Sent = JoinHandle<Result<Option<PendingResult>, SessionError>>;
+
+    fn send_request(fixture: &LoopbackFixture, body_len_hint: usize) -> Sent {
+        let inner = fixture.inner.clone();
+        tokio::spawn(async move {
+            send_frame_request(
+                &inner,
+                |out: &mut Vec<u8>| out.extend_from_slice(&REQUEST),
+                body_len_hint,
+                true,
+                true,
+                Duration::from_secs(5),
+            )
+            .await
+        })
+    }
+
+    fn queue_acks(fixture: &LoopbackFixture, msg_ids: &[i64]) {
+        fixture
+            .inner
+            .pending_acks
+            .lock()
+            .unwrap()
+            .extend_from_slice(msg_ids);
+    }
+
+    fn queued_acks(fixture: &LoopbackFixture) -> Vec<i64> {
+        fixture.inner.pending_acks.lock().unwrap().clone()
+    }
+
+    fn server_message(body: Vec<u8>) -> PlainMessage {
+        PlainMessage {
+            msg_id: (unix_time() << 32) | 1,
+            seq_no: 0,
+            body: bytes::Bytes::from(body),
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_acks_travel_in_the_same_frame_as_a_request() {
+        let mut fixture = loopback_fixture().await;
+        queue_acks(&fixture, &[1001, 1002]);
+        let sent = send_request(&fixture, REQUEST.len());
+
+        let frame = read_sent(&mut fixture).await;
+        let messages = parse_session_incoming(&frame).expect("container parses");
+        assert_eq!(messages.len(), 2);
+        let (ack, request) = (&messages[0], &messages[1]);
+        assert!(matches!(ack.service, ServiceBody::MsgsAck));
+        let expected_ack = crate::tl::generated::types::ctor::MsgsAck {
+            msg_ids: vec![1001, 1002],
+        }
+        .object_vec();
+        assert_eq!(ack.body[..], expected_ack[..]);
+        assert_eq!(request.body[..], REQUEST[..]);
+
+        // Inner ids rise and the container has the highest one. Only the
+        // request counts as content.
+        assert!(ack.msg_id < request.msg_id);
+        assert!(request.msg_id < frame.msg_id);
+        assert_eq!((ack.seq_no, request.seq_no, frame.seq_no), (0, 1, 2));
+
+        // The caller waits on the request, and the container points at it.
+        assert!(fixture.inner.pending.contains_key(&request.msg_id));
+        assert!(!fixture.inner.pending.contains_key(&frame.msg_id));
+        assert_eq!(rejected_request(&fixture.inner, frame.msg_id), request.msg_id);
+        assert!(queued_acks(&fixture).is_empty());
+
+        complete(
+            &fixture.inner,
+            request.msg_id,
+            Ok(bytes::Bytes::from_static(b"done")),
+        );
+        let outcome = sent.await.unwrap().unwrap().unwrap().unwrap();
+        assert_eq!(&outcome[..], b"done");
+        assert!(queued_acks(&fixture).is_empty());
+        assert!(fixture.inner.containers.is_empty());
+        assert!(fixture.inner.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn requests_are_sent_plain_when_acks_do_not_apply() {
+        let mut fixture = loopback_fixture().await;
+
+        // Nothing to acknowledge.
+        let sent = send_request(&fixture, REQUEST.len());
+        let frame = read_sent(&mut fixture).await;
+        assert_eq!(frame.body[..], REQUEST[..]);
+        assert_eq!(frame.seq_no, 1);
+        assert!(fixture.inner.containers.is_empty());
+        complete(&fixture.inner, frame.msg_id, Ok(bytes::Bytes::new()));
+        sent.await.unwrap().unwrap();
+
+        // A body declared as large keeps its own frame.
+        queue_acks(&fixture, &[2001]);
+        let sent = send_request(&fixture, ACK_CONTAINER_MAX_BODY_HINT + 1);
+        let frame = read_sent(&mut fixture).await;
+        assert_eq!(frame.body[..], REQUEST[..]);
+        assert_eq!(queued_acks(&fixture), vec![2001]);
+        complete(&fixture.inner, frame.msg_id, Ok(bytes::Bytes::new()));
+        sent.await.unwrap().unwrap();
+
+        // A frame nobody waits on is not used to carry them either.
+        send_body(
+            &fixture.inner,
+            Arc::from(&REQUEST[..]),
+            false,
+            false,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let frame = read_sent(&mut fixture).await;
+        assert_eq!(frame.body[..], REQUEST[..]);
+        assert_eq!(queued_acks(&fixture), vec![2001]);
+    }
+
+    #[tokio::test]
+    async fn bad_salt_for_the_container_reaches_the_request_and_requeues_acks() {
+        let mut fixture = loopback_fixture().await;
+        queue_acks(&fixture, &[3001, 3002]);
+        let sent = send_request(&fixture, REQUEST.len());
+        let frame = read_sent(&mut fixture).await;
+
+        // The server names the container, not the request inside it.
+        let mut body = crate::mtproto::service::BAD_SERVER_SALT.to_le_bytes().to_vec();
+        body.extend_from_slice(&frame.msg_id.to_le_bytes());
+        body.extend_from_slice(&frame.seq_no.to_le_bytes());
+        body.extend_from_slice(&48i32.to_le_bytes());
+        body.extend_from_slice(&77i64.to_le_bytes());
+        dispatch_plain(&fixture.inner, server_message(body)).await;
+
+        let outcome = sent.await.unwrap().unwrap().unwrap();
+        assert!(matches!(outcome, Err(SessionError::BadServerSalt)));
+        assert_eq!(fixture.inner.salt.load(Ordering::Relaxed), 77);
+        // The frame was thrown away, so the acknowledgements are owed again.
+        assert_eq!(queued_acks(&fixture), vec![3001, 3002]);
+        assert!(fixture.inner.containers.is_empty());
+        assert!(!fixture.inner.ack_containers_off.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn rejected_container_is_resent_plain_and_not_tried_again() {
+        let mut fixture = loopback_fixture().await;
+        queue_acks(&fixture, &[4001]);
+        let sent = send_request(&fixture, REQUEST.len());
+        let frame = read_sent(&mut fixture).await;
+        assert_eq!(parse_session_incoming(&frame).unwrap().len(), 2);
+
+        // bad_msg_notification 64: invalid container.
+        let mut body = crate::mtproto::service::BAD_MSG_NOTIFICATION
+            .to_le_bytes()
+            .to_vec();
+        body.extend_from_slice(&frame.msg_id.to_le_bytes());
+        body.extend_from_slice(&frame.seq_no.to_le_bytes());
+        body.extend_from_slice(&64i32.to_le_bytes());
+        dispatch_plain(&fixture.inner, server_message(body)).await;
+
+        // The same request goes out again on its own.
+        let retry = read_sent(&mut fixture).await;
+        assert_eq!(retry.body[..], REQUEST[..]);
+        assert!(retry.msg_id > frame.msg_id);
+        assert!(fixture.inner.ack_containers_off.load(Ordering::Relaxed));
+        assert_eq!(queued_acks(&fixture), vec![4001]);
+        complete(
+            &fixture.inner,
+            retry.msg_id,
+            Ok(bytes::Bytes::from_static(b"ok")),
+        );
+        let outcome = sent.await.unwrap().unwrap().unwrap().unwrap();
+        assert_eq!(&outcome[..], b"ok");
+
+        // Later requests on this session leave the acknowledgements alone.
+        let sent = send_request(&fixture, REQUEST.len());
+        let frame = read_sent(&mut fixture).await;
+        assert_eq!(frame.body[..], REQUEST[..]);
+        assert_eq!(queued_acks(&fixture), vec![4001]);
+        complete(&fixture.inner, frame.msg_id, Ok(bytes::Bytes::new()));
+        sent.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn carried_acks_return_to_the_queue_unless_delivered() {
+        let fixture = loopback_fixture().await;
+        let dropped = CarriedAcks {
+            inner: fixture.inner.as_ref(),
+            msg_ids: vec![5001, 5002],
+            ack_msg_id: 4,
+            ack_seq_no: 0,
+            delivered: false,
+        };
+        drop(dropped);
+        assert_eq!(queued_acks(&fixture), vec![5001, 5002]);
+
+        let delivered = CarriedAcks {
+            inner: fixture.inner.as_ref(),
+            msg_ids: vec![5003],
+            ack_msg_id: 8,
+            ack_seq_no: 0,
+            delivered: true,
+        };
+        drop(delivered);
+        assert_eq!(queued_acks(&fixture), vec![5001, 5002]);
     }
 }
